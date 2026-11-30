@@ -1,4 +1,5 @@
 import argparse
+import contextlib
 import ctypes
 import hashlib
 import json
@@ -23,7 +24,10 @@ from unicodedata import normalize
 import asyncio
 import aiohttp
 from bs4 import BeautifulSoup
-from seleniumbase import SB
+try:
+    from seleniumbase import SB
+except ImportError:
+    SB = None
 import requests
 from packaging import version
 import ffmpeg_downloader as ffdl
@@ -38,13 +42,17 @@ logging.getLogger('asyncio').setLevel(logging.CRITICAL)
 logging.getLogger('aiohttp').setLevel(logging.CRITICAL)
 
 try:
-    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
-    sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+    stdout_reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if callable(stdout_reconfigure):
+        stdout_reconfigure(encoding='utf-8', errors='replace')
+    stderr_reconfigure = getattr(sys.stderr, "reconfigure", None)
+    if callable(stderr_reconfigure):
+        stderr_reconfigure(encoding='utf-8', errors='replace')
 except Exception:
     pass
 
 
-CURRENT_VERSION = "1.6.0+custom.v5"
+CURRENT_VERSION = "1.6.3+custom.v5"
 SUPPORTED_FORMATS = [".mp4", ".mkv", ".mov", ".avi", ".ts"]
 RESOLUTIONS = ["chunked", "2160p60", "2160p30", "2160p20", "1440p60", "1440p30", "1440p20", "1080p60", "1080p30", "1080p20", "720p60", "720p30", "720p20", "480p60", "480p30", "360p60", "360p30", "160p60", "160p30", "audio_only"]
 
@@ -52,6 +60,7 @@ CLI_MODE = False
 CLI_DOWNLOAD_FROM_START = False
 # Set only while Folder Bulk Recovery is actively resolving a VOD.
 BULK_RECOVERY_MODE = False
+CLI_QUALITY = None
 
 if sys.platform == 'win32' and sys.version_info < (3, 12):
     try:
@@ -65,7 +74,20 @@ if sys.platform == 'win32' and sys.version_info < (3, 12):
 
 class ReturnToMain(Exception):
     pass
-                
+
+
+def exit_interrupted():
+    # Flush stdout/stderr and exit on Ctrl+C without skipping cleanup.
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
+    try:
+        sys.stderr.flush()
+    except Exception:
+        pass
+    raise SystemExit(0)
+
 def return_to_main_menu():
     raise ReturnToMain()
 
@@ -163,7 +185,7 @@ def get_default_downloader():
         return "ffmpeg"
     except Exception:
         return "ffmpeg"
-    
+
 
 def get_yt_dlp_custom_options(is_live=False):
     try:
@@ -364,7 +386,7 @@ def get_websites_tracker_url():
         print("\n✖  Invalid URL! Please enter a URL from Twitchtracker, Streamscharts, or Sullygnome.\n")
 
 
-def format_iso_datetime(iso_datetime: str):   
+def format_iso_datetime(iso_datetime: str):
     if not iso_datetime:
         return None
     iso_datetime = iso_datetime.strip()
@@ -377,9 +399,12 @@ def format_iso_datetime(iso_datetime: str):
                 cleaned += '+00:00' if 'UTC' in iso_datetime or 'GMT' in iso_datetime else ''
             dt = datetime.fromisoformat(cleaned)
         else:
-            # Assume UTC if no timezone info
-            dt = datetime.fromisoformat(iso_datetime + '+00:00')
-            
+            # Strings already carrying a negative UTC offset (-05:00) parse directly
+            try:
+                dt = datetime.fromisoformat(iso_datetime)
+            except ValueError:
+                dt = datetime.fromisoformat(iso_datetime + '+00:00')
+
         return dt.strftime("%Y-%m-%d %H:%M:%S")
     except Exception:
         print(f"Error parsing datetime '{iso_datetime}'")
@@ -416,17 +441,17 @@ def print_get_twitch_clip_url_menu():
 def print_get_twitch_url_or_name_menu():
     while True:
         user_input = input("Enter Stream URL or streamer name: ").strip(" \"'")
-        
+
         if "twitch.tv" in user_input:
             return user_input
-        
+
         if user_input and not user_input.startswith("http"):
             streamer_name = user_input.lstrip("@")
             return f"https://www.twitch.tv/{streamer_name}"
-        
+
         if user_input.startswith("http"):
             return user_input
-        
+
         print("\n✖  Invalid input! Please try again:\n")
 
 
@@ -498,6 +523,7 @@ def copy_tree_overwrite(source_dir, destination_dir, preserve_relative_paths=Non
     preserve_relative_paths = preserve_relative_paths or set()
     ignore_dirs = ignore_dirs or {"__pycache__", ".git", ".github"}
     ignore_files = ignore_files or set()
+    copy_failures = []
 
     for root_dir, dir_names, file_names in os.walk(source_dir):
         dir_names[:] = [d for d in dir_names if d not in ignore_dirs]
@@ -518,9 +544,13 @@ def copy_tree_overwrite(source_dir, destination_dir, preserve_relative_paths=Non
             destination_file_path = os.path.join(destination_root, file_name)
             try:
                 os.makedirs(os.path.dirname(destination_file_path), exist_ok=True)
+                if os.path.isdir(destination_file_path):
+                    raise IsADirectoryError(f"destination path is a directory: {destination_file_path}")
                 shutil.copy2(source_file_path, destination_file_path)
-            except Exception:
-                pass
+            except Exception as copy_err:
+                copy_failures.append((relative_path.replace("\\", "/"), str(copy_err)))
+
+    return copy_failures
 
 
 def merge_settings_defaults(new_settings_path, user_settings_path):
@@ -592,11 +622,16 @@ def perform_self_update(latest_version_str=None):
         # Copy files over, preserving user settings
         current_directory = os.path.dirname(os.path.realpath(__file__))
         preserve_paths = {"config/settings.json"}
-        copy_tree_overwrite(
+        copy_failures = copy_tree_overwrite(
             source_dir=extracted_root_path,
             destination_dir=current_directory,
             preserve_relative_paths=preserve_paths,
         )
+        for failed_path, failure_reason in copy_failures:
+            print(f"\n⚠ Could not update {failed_path}: {failure_reason}")
+        if any(failed_path == "vod_recovery.py" for failed_path, _ in copy_failures):
+            print("\n✖  Core file could not be updated; aborting so the version number stays truthful.")
+            return False
 
         # Merge any new default settings keys into user's settings
         new_settings_path = os.path.join(extracted_root_path, "config", "settings.json")
@@ -629,35 +664,35 @@ def perform_self_update(latest_version_str=None):
 def fetch_vod_vod_streams(streamer_name):
     try:
         response = requests.get(f"https://api.vodvod.top/channels/@{streamer_name}", headers=return_user_agent(), timeout=15)
-        
+
         if response.status_code != 200:
             return None
-            
+
         data = response.json()
-        
+
         if not data or not isinstance(data, list):
             return None
-            
+
         streams = []
         for item in data:
             try:
                 metadata = item.get('Metadata', {})
                 start_time = metadata.get('StartTime', '')
-                
+
                 if start_time:
                     dt_utc = datetime.fromisoformat(start_time.replace('Z', '+00:00'))
                     dt_local = dt_utc.astimezone()
-                    
+
                     dt_utc_str = dt_utc.strftime("%Y-%m-%d %H:%M:%S")
                     dt_local_str = dt_local.strftime("%Y-%m-%d %H:%M:%S")
-                    
+
                     duration_hours = None
                     hls_duration = metadata.get('HlsDurationSeconds', {})
                     if isinstance(hls_duration, dict) and hls_duration.get('Valid'):
                         duration_seconds = hls_duration.get('Float64', 0)
                         if duration_seconds > 0:
                             duration_hours = round(duration_seconds / 3600, 1)
-                    
+
                     stream = {
                         'dt_utc': dt_utc_str,
                         'dt_local': dt_local_str,
@@ -666,12 +701,12 @@ def fetch_vod_vod_streams(streamer_name):
                         'stream_id': metadata.get('StreamID', ''),
                     }
                     streams.append(stream)
-                    
+
             except Exception as e:
                 continue
-                
+
         return streams if streams else None
-        
+
     except Exception:
         return None
 
@@ -686,34 +721,34 @@ def get_datetime_from_vod_vod(url):
             streamer_name, stream_id = parse_sullygnome_url(url)
         else:
             return None, None
-        
+
         response = requests.get(f"https://api.vodvod.top/channels/@{streamer_name}", headers=return_user_agent(), timeout=15)
-        
+
         if response.status_code != 200:
             return None, None
-            
+
         data = response.json()
-        
+
         if not data or not isinstance(data, list):
             return None, None
-            
+
         for item in data:
             try:
                 metadata = item.get('Metadata', {})
                 found_stream_id = metadata.get('StreamID', '')
-                
+
                 if str(found_stream_id) == str(stream_id):
                     start_time = metadata.get('StartTime', '')
-                    
+
                     if start_time:
                         dt_utc = datetime.fromisoformat(start_time.replace('Z', '+00:00'))
                         return dt_utc.strftime("%Y-%m-%d %H:%M:%S"), None
-                    
+
             except Exception:
                 continue
-                
+
         return None, None
-        
+
     except Exception:
         return None, None
 
@@ -765,7 +800,7 @@ def merge_api_and_vod_streams(api_streams, vod_streams):
     return result if result else None
 
 def fetch_recent_streams_api(streamer_name, max_streams=100):
-    try:        
+    try:
         query = """
         query($login: String!, $first: Int!) {
             user(login: $login) {
@@ -785,10 +820,10 @@ def fetch_recent_streams_api(streamer_name, max_streams=100):
             }
         }
         """
-        
+
         variables = {"login": streamer_name, "first": max_streams}
         payload = {"query": query, "variables": variables}
-        
+
         res = requests.post(
             "https://gql.twitch.tv/gql",
             json=payload,
@@ -800,34 +835,34 @@ def fetch_recent_streams_api(streamer_name, max_streams=100):
             },
             timeout=30,
         )
-        
-        
+
+
         if res.status_code != 200:
             return None
-            
+
         data = res.json()
-            
+
         if not data or "data" not in data or not data["data"]:
             return None
-            
+
         user_data = data["data"].get("user")
-        
+
         if not user_data:
             return None
-            
+
         videos = user_data.get("videos", {}).get("edges", [])
         streams = []
-        
+
         for i, edge in enumerate(videos):
             node = edge.get("node", {})
             if not node:
                 continue
-                
+
             try:
                 created_at_iso = node.get("createdAt") or node.get("publishedAt")
                 if not created_at_iso:
                     continue
-                    
+
                 dt_utc = datetime.fromisoformat(created_at_iso.replace("Z", "+00:00"))
                 dt_utc_str = dt_utc.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -847,41 +882,43 @@ def fetch_recent_streams_api(streamer_name, max_streams=100):
                 animated_url = node.get("animatedPreviewURL", "")
                 extracted_vod_id = None
                 extracted_timestamp = None
-                
+
                 if preview_url:
                     try:
                         url_parts = preview_url.split('/')
                         for part in url_parts:
                             if f'_{streamer_name}_' in part:
-                                segments = part.split('_')
-                                if len(segments) >= 4:
-                                    extracted_vod_id = segments[2]
-                                    extracted_timestamp = segments[3]
+                                segments = part.split(f'_{streamer_name}_', 1)[1].split('_')
+                                if len(segments) >= 2:
+                                    extracted_vod_id = segments[0]
+                                    extracted_timestamp = segments[1]
                                     break
                     except Exception as e:
                         pass
-                
+
                 if not extracted_vod_id and animated_url:
                     try:
                         url_parts = animated_url.split('/')
                         for part in url_parts:
                             if f'_{streamer_name}_' in part:
-                                segments = part.split('_')
-                                if len(segments) >= 4:
-                                    extracted_vod_id = segments[2]
-                                    extracted_timestamp = segments[3]
+                                segments = part.split(f'_{streamer_name}_', 1)[1].split('_')
+                                if len(segments) >= 2:
+                                    extracted_vod_id = segments[0]
+                                    extracted_timestamp = segments[1]
                                     break
                     except Exception as e:
                         pass
-                
+
                 final_timestamp = dt_utc_str
                 final_local_timestamp = dt_local_str
                 if extracted_timestamp:
                     try:
-                        dt_from_url = datetime.fromtimestamp(int(extracted_timestamp), timezone.utc)
-                        final_timestamp = dt_from_url.strftime("%Y-%m-%d %H:%M:%S")
-                        dt_local_from_url = dt_from_url.astimezone()
-                        final_local_timestamp = dt_local_from_url.strftime("%Y-%m-%d %H:%M:%S")
+                        # Thumbnail URLs embed YYYYMMDDHHMMSS (UTC), not epoch seconds.
+                        dt_from_url = datetime.strptime(extracted_timestamp, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+                        if abs((dt_from_url - dt_utc).total_seconds()) < 86400:
+                            final_timestamp = dt_from_url.strftime("%Y-%m-%d %H:%M:%S")
+                            dt_local_from_url = dt_from_url.astimezone()
+                            final_local_timestamp = dt_local_from_url.strftime("%Y-%m-%d %H:%M:%S")
                     except Exception as e:
                         pass
 
@@ -893,23 +930,23 @@ def fetch_recent_streams_api(streamer_name, max_streams=100):
                     'stream_id': extracted_vod_id or node.get("id", ""),
                 }
                 streams.append(stream)
-                
+
             except Exception as e:
                 continue
-        
+
         return streams
-        
+
     except Exception as e:
         return None
 
 
 def get_latest_streams(streamer_name=None, skip_gql=False):
-    if not streamer_name:   
+    if not streamer_name:
         streamer_name = input("\nEnter streamer name: ").strip().lower()
     url = f"https://twitchtracker.com/{streamer_name}/streams"
-    
+
     current_page = 1
-    
+
     print("\nSearching for streams...")
     streams = None
     if not skip_gql:
@@ -927,7 +964,7 @@ def get_latest_streams(streamer_name=None, skip_gql=False):
         with ThreadPoolExecutor(max_workers=2) as executor:
             future_api = executor.submit(fetch_with_retry, fetch_recent_streams_api, streamer_name)
             future_vod = executor.submit(fetch_with_retry, fetch_vod_vod_streams, streamer_name)
-            
+
             api_streams = future_api.result()
             vod_streams = future_vod.result()
 
@@ -936,7 +973,7 @@ def get_latest_streams(streamer_name=None, skip_gql=False):
     if streams:
         print(f"✓ Found {len(streams)} streams")
     else:
-        
+
         max_retries = 5
         for attempt in range(max_retries):
             try:
@@ -969,21 +1006,21 @@ def get_latest_streams(streamer_name=None, skip_gql=False):
     rows_per_page = 10
     total_rows = len(streams)
     total_pages = (total_rows + rows_per_page - 1) // rows_per_page
-    
+
     def display_streams(page_num):
         start_idx = (page_num - 1) * 10
         end_idx = min(start_idx + 10, total_rows)
         rows_to_display = streams[start_idx:end_idx]
-        
+
         has_duration = any(row.get('duration') is not None for row in rows_to_display)
-        
+
         if has_duration:
             print("\n#   Date                Duration    Title")
             print("-" * 80)
         else:
             print("\n#   Date                Title")
             print("-" * 60)
-        
+
         stream_info = []
         valid_streams = []
         for idx, row in enumerate(rows_to_display, start_idx + 1):
@@ -995,26 +1032,26 @@ def get_latest_streams(streamer_name=None, skip_gql=False):
                 if len(title) > 75:
                     title = title[:72] + "..."
                 video_id = row['stream_id']
-                
+
                 if not video_id or video_id == 'None' or str(video_id).strip() == '':
                     continue
-                
+
                 stream_info.append((video_id, date_str, date_utc, title))
                 valid_streams.append(idx)
-                
+
                 if has_duration:
                     duration_str = (str(round(row['duration'], 1)) + " hrs" if row['duration'] is not None else "").ljust(10)
                     print(f"{idx_str} {date_str} {duration_str} {title}")
                 else:
                     print(f"{idx_str} {date_str} {title}")
-                    
+
             except Exception as e:
                 print(f"\n✖  Error processing stream {idx}: {str(e)}")
                 continue
         return stream_info, valid_streams
-    
+
     stream_info, valid_streams = display_streams(current_page)
-    
+
     if not stream_info:
         print("\n✖  No valid streams found!")
         return
@@ -1148,12 +1185,12 @@ def check_for_updates():
                         deps_script = os.path.join(script_dir, "install_dependencies.py")
                         if os.path.isfile(deps_script):
                             print("\nUpdating dependencies...")
-                            subprocess.check_call([sys.executable, deps_script])
+                            subprocess.check_call([sys.executable, deps_script, "--deps-only"])
                     except Exception as dep_err:
                         print(f"\nWarning: Could not update dependencies automatically: {dep_err}")
                     if get_yes_no_choice("Restart Vod Recovery now?"):
+                        script_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vod_recovery.py")
                         try:
-                            script_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "vod_recovery.py")
                             os.execl(sys.executable, sys.executable, script_path)
                         except Exception:
                             try:
@@ -1161,11 +1198,11 @@ def check_for_updates():
                             except Exception:
                                 pass
                             sys.exit(0)
-                input("\nPress Enter to continue...")
+                    if get_yes_no_choice("Exit Vod Recovery now?"):
+                        print("\nExiting...\n")
+                        sys.exit(0)
+                print("\nReturning to main menu...")
                 return_to_main_menu()
-            else:
-                input("\nPress Enter to continue...")
-                return
         else:
             print(f"\n\033[92m\u2713 Vod Recovery is up to date ({CURRENT_VERSION}).\033[0m")
             input("\nPress Enter to continue...")
@@ -1301,6 +1338,11 @@ def write_m3u8_to_file(m3u8_link, destination_path, max_retries=5):
                 generated_m3u8 = generate_m3u8_from_segments(base_url)
                 if generated_m3u8:
                     absolute_m3u8 = make_m3u8_segments_absolute(generated_m3u8, base_url)
+                    try:
+                        with open(generated_path, "w", encoding="utf-8") as gen_file:
+                            gen_file.write(absolute_m3u8)
+                    except Exception:
+                        pass
                     with open(destination_path, "w", encoding="utf-8") as m3u8_file:
                         m3u8_file.write(absolute_m3u8)
                     return destination_path
@@ -1330,7 +1372,7 @@ def get_use_progress_bar():
         return use_progress_bar if use_progress_bar is not None else True
     except Exception:
         return True
-        
+
 
 def get_log_filepath(streamer_name, video_id):
     log_filename = os.path.join(get_default_directory(), f"{streamer_name}_{video_id}_log.txt")
@@ -1709,6 +1751,8 @@ def return_user_agent():
 
 
 def calculate_epoch_timestamp(timestamp, seconds):
+    if not timestamp:
+        return None
     try:
         epoch_timestamp = ((datetime.strptime(timestamp, "%Y-%m-%d %H:%M:%S") + timedelta(seconds=seconds)) - datetime(1970, 1, 1)).total_seconds()
         return epoch_timestamp
@@ -1953,9 +1997,9 @@ def set_default_directory():
             if not file_path:
                 print("\nNo directory entered! Returning to main menu...")
                 return
-            
+
             file_path = os.path.expanduser(file_path)
-            
+
             try:
                 os.makedirs(file_path, exist_ok=True)
             except Exception as e:
@@ -2056,11 +2100,8 @@ def parse_vod_filename_with_Brackets(m3u8_video_filename):
 
 
 def remove_chars_from_ordinal_numbers(datetime_string):
-    ordinal_numbers = ["th", "nd", "st", "rd"]
-    for exclude_string in ordinal_numbers:
-        if exclude_string in datetime_string:
-            return datetime_string.replace(datetime_string.split(" ")[1], datetime_string.split(" ")[1][:-len(exclude_string)])
-    return datetime_string
+    # Strip ordinal suffixes only when attached to a day number
+    return re.sub(r"(\d{1,2})(st|nd|rd|th)\b", r"\1", datetime_string, flags=re.IGNORECASE)
 
 
 def generate_website_links(streamer_name, video_id, tracker_url=None):
@@ -2127,7 +2168,7 @@ def website_clip_recover():
         duration_twitchtracker, prefetched_html = parse_duration_twitchtracker(tracker_url)
         # print(f"Duration: {duration_twitchtracker}")
 
-        clip_recover(streamer, video_id, int(duration_twitchtracker), tracker_url=tracker_url, prefetched_html=prefetched_html)
+        clip_recover(streamer, video_id, int(duration_twitchtracker) if duration_twitchtracker else 0, tracker_url=tracker_url, prefetched_html=prefetched_html)
     elif "sullygnome" in tracker_url:
         streamer, video_id = parse_sullygnome_url(tracker_url)
 
@@ -2150,7 +2191,7 @@ def manual_vod_recover():
             break
         else:
             print("\n✖  No streamer name! Please try again:\n")
-        
+
     while True:
         video_id = input("Enter the Video ID (from: Twitchtracker/Streamscharts/Sullygnome URL): ")
         if video_id.strip():
@@ -2275,9 +2316,19 @@ async def get_vod_urls(streamer_name, video_id, start_timestamp):
 
     print("\nSearching for M3U8 URL...")
 
+    epoch_by_offset = {}
+    for seconds in range(-30, 60):
+        ts = calculate_epoch_timestamp(start_timestamp, seconds)
+        if ts is None:
+            raise ValueError(
+                f"Invalid start timestamp: {start_timestamp!r}. "
+                "Expected 'YYYY-MM-DD HH:MM:SS'."
+            )
+        epoch_by_offset[seconds] = int(ts)
+
     def build_urls(quality_list):
         return [
-            f"{domain.strip()}{str(hashlib.sha1(f'{streamer_name}_{video_id}_{int(calculate_epoch_timestamp(start_timestamp, seconds))}'.encode('utf-8')).hexdigest())[:20]}_{streamer_name}_{video_id}_{int(calculate_epoch_timestamp(start_timestamp, seconds))}/{quality}/{m3u8_name}"
+            f"{domain.strip()}{hashlib.sha1(f'{streamer_name}_{video_id}_{epoch_by_offset[seconds]}'.encode('utf-8')).hexdigest()[:20]}_{streamer_name}_{video_id}_{epoch_by_offset[seconds]}/{quality}/{m3u8_name}"
             for seconds in range(-30, 60)
             for domain in domains if domain.strip()
             for quality in quality_list
@@ -2288,7 +2339,7 @@ async def get_vod_urls(streamer_name, video_id, start_timestamp):
         successful_url = None
         progress_printed = False
         try:
-            connector = aiohttp.TCPConnector(limit=100, force_close=True)
+            connector = aiohttp.TCPConnector(limit=100)
             async with aiohttp.ClientSession(connector=connector) as session:
                 tasks = [fetch_status(session, url, error_stats=error_stats, retries=5, timeout=25) for url in url_list]
                 task_objects = [asyncio.create_task(task) for task in tasks]
@@ -2333,7 +2384,7 @@ async def get_vod_urls(streamer_name, video_id, start_timestamp):
         try_more = CLI_MODE and not BULK_RECOVERY_MODE
         if not CLI_MODE and not BULK_RECOVERY_MODE:
             try:
-                try_more = await asyncio.to_thread(get_yes_no_choice, "No M3U8 URL found. Try more? (low chance)")
+                try_more = get_yes_no_choice("No M3U8 URL found. Try more? (low chance)")
             except EOFError:
                 try_more = False
         if try_more:
@@ -2368,7 +2419,9 @@ async def get_vod_urls(streamer_name, video_id, start_timestamp):
 def get_chunked_actual_resolution(m3u8_url):
     try:
         ffprobe_path = get_ffprobe_path()
-        
+        if not ffprobe_path:
+            return None
+
         m3u8_command = [
             ffprobe_path,
             "-v", "quiet",
@@ -2377,20 +2430,20 @@ def get_chunked_actual_resolution(m3u8_url):
             "-select_streams", "v:0",
             m3u8_url
         ]
-        
+
         result = subprocess.run(m3u8_command, capture_output=True, text=True, timeout=15, check=False)
         if result.returncode != 0 or not result.stdout:
             return None
-        
+
         probe_data = json.loads(result.stdout)
-        
+
         if not probe_data.get("streams"):
             return None
-            
+
         video_stream = probe_data["streams"][0]
         width = video_stream.get("width")
         height = video_stream.get("height")
-        
+
         fps_str = video_stream.get("r_frame_rate", "30/1")
         try:
             if "/" in fps_str:
@@ -2400,10 +2453,10 @@ def get_chunked_actual_resolution(m3u8_url):
                 fps = round(float(fps_str))
         except (ValueError, ZeroDivisionError):
             fps = 30
-            
+
         if not width or not height:
             return None
-            
+
         if height >= 2160:
             res_name = "2160p"
         elif height >= 1440:
@@ -2418,29 +2471,23 @@ def get_chunked_actual_resolution(m3u8_url):
             res_name = "360p"
         else:
             res_name = "160p"
-            
+
         return f"{res_name}{fps}"
-        
+
     except (subprocess.TimeoutExpired, json.JSONDecodeError, KeyError, ValueError):
         return None
 
 
-def return_supported_qualities(m3u8_link):
-    if m3u8_link is None:
-        return None
-
-    always_best_quality = read_config_by_key("settings", "ALWAYS_BEST_QUALITY")
-
-    found_quality = None
+def detect_m3u8_quality(m3u8_link):
     for res in RESOLUTIONS:
         if f"/{res}/" in m3u8_link:
-            found_quality = res
-            break
-    if not found_quality:
-        found_quality = "chunked"
+            return res
+    return "chunked"
 
-    if always_best_quality is True and found_quality == "chunked":
-        return m3u8_link
+
+def probe_available_qualities(m3u8_link, found_quality=None):
+    if found_quality is None:
+        found_quality = detect_m3u8_quality(m3u8_link)
 
     print("Checking for available qualities...")
 
@@ -2464,25 +2511,25 @@ def return_supported_qualities(m3u8_link):
 
     with ThreadPoolExecutor() as executor:
         quality_futures = {executor.submit(check_quality, res): res for res in RESOLUTIONS}
-        
+
         chunked_future = None
         if "chunked" in RESOLUTIONS:
             chunked_url = m3u8_link.replace(f"/{found_quality}/", "/chunked/")
             chunked_future = executor.submit(get_chunked_actual_resolution, chunked_url)
-        
+
         valid_resolutions = []
-        for future in quality_futures:
+        for future in as_completed(quality_futures):
             try:
-                result = future.result(timeout=15)
+                result = future.result()
                 if result:
                     valid_resolutions.append(result)
             except Exception:
                 continue
-        
+
         chunked_resolution_info = None
         if chunked_future and "chunked" in valid_resolutions:
             try:
-                chunked_resolution_info = chunked_future.result(timeout=15)
+                chunked_resolution_info = chunked_future.result()
             except Exception:
                 chunked_resolution_info = None
 
@@ -2491,9 +2538,45 @@ def return_supported_qualities(m3u8_link):
             print(f"\n\033[93m  Errors while checking qualities:\033[0m")
             for err in check_errors[:5]:
                 print(f"  {err}")
-        return None
+        return None, found_quality, None
 
     valid_resolutions.sort(key=RESOLUTIONS.index)
+    return valid_resolutions, found_quality, chunked_resolution_info
+
+
+def resolve_cli_quality(m3u8_link, valid_resolutions, found_quality):
+    requested = CLI_QUALITY
+    if requested == "best":
+        requested = valid_resolutions[0]
+    elif requested == "source":
+        requested = "chunked"
+
+    if requested not in valid_resolutions:
+        raise SystemExit(
+            f"Error: Quality '{CLI_QUALITY}' is not available for this VOD. "
+            f"Available: {', '.join(valid_resolutions)}"
+        )
+
+    print(f"Quality: {requested}")
+    return m3u8_link.replace(f"/{found_quality}/", f"/{requested}/")
+
+
+def return_supported_qualities(m3u8_link):
+    if m3u8_link is None:
+        return None
+
+    always_best_quality = read_config_by_key("settings", "ALWAYS_BEST_QUALITY")
+    found_quality = detect_m3u8_quality(m3u8_link)
+
+    if always_best_quality is True and found_quality == "chunked" and not CLI_QUALITY:
+        return m3u8_link
+
+    valid_resolutions, found_quality, chunked_resolution_info = probe_available_qualities(m3u8_link, found_quality)
+    if not valid_resolutions:
+        return None
+
+    if CLI_QUALITY:
+        return resolve_cli_quality(m3u8_link, valid_resolutions, found_quality)
 
     if always_best_quality or BULK_RECOVERY_MODE:
         best_resolution = valid_resolutions[0]
@@ -2563,29 +2646,36 @@ _seleniumbase_version_checked = False
 def check_seleniumbase_version():
     global _seleniumbase_version_checked
     if _seleniumbase_version_checked:
-        return
+        return SB is not None
     try:
+        if SB is None:
+            print("\n✖  seleniumbase is not installed - browser search is unavailable.")
+            print("    Install it with: python -m pip install seleniumbase\n")
+            return False
         requirements_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib", "requirements.txt")
         required_version = None
+        install_spec = None
 
         with open(requirements_path, "r", encoding="utf-8") as req_file:
             for line in req_file:
-                match = re.match(r"seleniumbase==([\d.]+)", line.strip())
+                match = re.match(r"seleniumbase(==|>=)([\d.]+)", line.strip())
                 if match:
-                    required_version = match.group(1)
+                    install_spec = match.group(0)
+                    required_version = match.group(2)
                     break
         installed_version = importlib.metadata.version("seleniumbase")
         if required_version and version.parse(installed_version) < version.parse(required_version):
-            print(f"Upgrading seleniumbase from {installed_version} to {required_version}...")
+            print(f"Upgrading seleniumbase from {installed_version} to match {install_spec}...")
             try:
-                subprocess.check_call([sys.executable, "-m", "pip", "install", f"seleniumbase=={required_version}"])
-                print(f"seleniumbase upgraded to {required_version}")
+                subprocess.check_call([sys.executable, "-m", "pip", "install", install_spec])
+                print("seleniumbase updated")
             except Exception as pip_e:
                 print(f"\033[91m[ERROR]\033[0m Could not upgrade seleniumbase: {pip_e}")
-    except Exception as e:
+    except Exception:
         pass
     finally:
         _seleniumbase_version_checked = True
+    return SB is not None
 
 
 def check_folder_write_permission():
@@ -2604,8 +2694,8 @@ def check_folder_write_permission():
 
 def is_permission_error(e):
     err_str = str(e).lower()
-    return ("access is denied" in err_str or 
-            "permission" in err_str or 
+    return ("access is denied" in err_str or
+            "permission" in err_str or
             "winerror 5" in err_str or
             (isinstance(e, Exception) and b"downloaded_files" in str(e).encode()))
 
@@ -2646,19 +2736,20 @@ def handle_selenium(url):
         else:
             input("\nPress Enter to exit...")
         sys.exit()
-    
+
     # Method 1: Try headless mode with CDP solve_captcha (no visible window)
     try:
-        check_seleniumbase_version()
+        if not check_seleniumbase_version():
+            return None
         with SB(uc=True, headless=True) as sb:
             try:
                 sb.activate_cdp_mode(url)
                 sb.sleep(3)
-                
+
                 for attempt in range(5):
                     sb.cdp.solve_captcha()
                     sb.sleep(4)
-                    
+
                     source = sb.cdp.get_page_source()
                     waiting_msg = [f"Waiting for {url.split('/')[2]} to respond...", "security verification"]
                     if all(msg not in source for msg in waiting_msg) and len(source) > 5000:
@@ -2666,10 +2757,10 @@ def handle_selenium(url):
                         sb.sleep(2)
                         source = sb.cdp.get_page_source()
                         return source
-                    
+
                     if attempt < 2:
                         sb.sleep(2)
-                
+
                 sb.cdp.scroll_down(100)
                 sb.sleep(2)
                 source = sb.cdp.get_page_source()
@@ -2683,11 +2774,12 @@ def handle_selenium(url):
     except Exception as e:
         if not is_permission_error(e):
             print(f"Headless mode failed: {e}")
-    
+
     # Method 2: Fallback to headed mode with uc_gui_click_captcha
     try:
         print("\nFalling back to headed browser mode...")
-        check_seleniumbase_version()
+        if not check_seleniumbase_version():
+            return None
         with SB(uc=True) as sb:
             try:
                 sb.activate_cdp_mode(url)
@@ -2722,7 +2814,8 @@ def selenium_get_latest_streams_from_twitchtracker(streamer_name):
         sys.exit()
     url = f"https://twitchtracker.com/{streamer_name}/streams"
     try:
-        check_seleniumbase_version()
+        if not check_seleniumbase_version():
+            return None
         with SB(uc=True) as sb:
             try:
                 sb.activate_cdp_mode(url)
@@ -3089,7 +3182,8 @@ def scrape_clip_slugs_from_tracker_page(tracker_url, prefetched_html=None):
 
     def _selenium_scrape():
         try:
-            check_seleniumbase_version()
+            if not check_seleniumbase_version():
+                return None
             with SB(uc=True, headless=True) as sb:
                 try:
                     sb.activate_cdp_mode(tracker_url)
@@ -3233,6 +3327,8 @@ def parse_datetime_twitchtracker(twitchtracker_url, skip_gql=False):
 
         if description_meta:
             description_content = description_meta.get("content")
+            if not isinstance(description_content, str):
+                description_content = ""
             match = re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", description_content)
             if match:
                 twitchtracker_datetime = match.group(0)
@@ -3305,15 +3401,16 @@ def unmute_vod(m3u8_link):
         video_filepath = get_vod_filepath(parse_streamer_from_m3u8_link(m3u8_link), parse_video_id_from_m3u8_link(m3u8_link))
     except Exception:
         video_filepath = os.path.join(get_default_directory(), "video.m3u8")
-    
+
     write_m3u8_to_file(m3u8_link, video_filepath)
-    
+
     with open(video_filepath, "r+", encoding="utf-8") as video_file:
         file_contents = video_file.readlines()
         video_file.seek(0)
 
-        is_fmp4 = "#EXT-X-MAP" in "".join(file_contents)
-        is_muted = "-muted" in "".join(file_contents)
+        file_contents_joined = "".join(file_contents)
+        is_fmp4 = "#EXT-X-MAP" in file_contents_joined
+        is_muted = "-muted" in file_contents_joined
         base_link = m3u8_link.rsplit("/", 1)[0] + "/"
 
         for line in file_contents:
@@ -3351,7 +3448,7 @@ def unmute_vod(m3u8_link):
             video_file.write(f"{absolute_segment}\n")
 
         video_file.truncate()
-    
+
     if is_muted:
         print(f"{os.path.normpath(video_filepath)} has been processed!\n")
 
@@ -3366,7 +3463,7 @@ def mark_invalid_segments_in_playlist(m3u8_link):
 
     with open(vod_file_path, "r", encoding="utf-8") as f:
         lines = f.read().splitlines()
-        
+
     map_uris = []
     for line in lines:
         if line.startswith("#EXT-X-MAP") and 'URI="' in line:
@@ -3379,7 +3476,11 @@ def mark_invalid_segments_in_playlist(m3u8_link):
 
     file_segments = [line for line in lines if line.startswith("http")]
     print("Checking for invalid segments...")
-    valid_segments = asyncio.run(validate_playlist_segments(file_segments + map_uris))
+    try:
+        valid_segments = asyncio.run(validate_playlist_segments(file_segments + map_uris))
+    except KeyboardInterrupt:
+        print("\n\nExiting...")
+        exit_interrupted()
 
     dead_maps = [uri for uri in map_uris if uri not in valid_segments]
     if dead_maps:
@@ -3430,8 +3531,11 @@ def return_m3u8_duration(m3u8_link):
 
 def check_if_unmuted_is_playable(m3u8_source):
     try:
+        ffprobe_path = get_ffprobe_path()
+        if not ffprobe_path:
+            return False
         cmd = [
-            get_ffprobe_path(),
+            ffprobe_path,
             '-protocol_whitelist', 'file,http,https,tcp,tls,crypto',
             '-i', m3u8_source
         ]
@@ -3468,12 +3572,14 @@ def process_m3u8_configuration(m3u8_link, skip_check=False, force_file_output=Fa
     if is_blocked_vod and os.path.exists(generated_path):
         return generated_path
 
-    try:
-        playlist_segments = get_all_playlist_segments(m3u8_link)
-    except Exception as e:
-        print(f"\n\033[93m  Could not fetch playlist segments: {e}\033[0m")
-        playlist_segments = []
     check_segments = read_config_by_key("settings", "CHECK_SEGMENTS") and not skip_check
+
+    playlist_segments = []
+    if check_segments:
+        try:
+            playlist_segments = get_all_playlist_segments(m3u8_link)
+        except Exception as e:
+            print(f"\n\033[93m  Could not fetch playlist segments: {e}\033[0m")
 
     m3u8_source = None
     if is_video_muted(m3u8_link):
@@ -3510,6 +3616,9 @@ def process_m3u8_configuration(m3u8_link, skip_check=False, force_file_output=Fa
             async def validate_with_timeout():
                 return await asyncio.wait_for(validate_playlist_segments(playlist_segments), timeout=60)
             asyncio.run(validate_with_timeout())
+        except KeyboardInterrupt:
+            print("\n\nExiting...")
+            exit_interrupted()
         except asyncio.TimeoutError:
             print("Segment validation timed out. Continuing without validation...")
         except Exception as e:
@@ -3526,7 +3635,7 @@ def get_all_playlist_segments(m3u8_link):
 
     segment_list = []
     base_link = m3u8_link.rsplit("/", 1)[0] + "/"
-    
+
     with open(video_file_path, "r+", encoding="utf-8") as video_file:
         file_contents = video_file.readlines()
         video_file.seek(0)
@@ -3567,7 +3676,7 @@ async def validate_playlist_segments(segments):
     valid_segments = []
     all_segments = [url.strip() for url in segments]
     available_segment_count = 0
-    
+
     batch_size = 250
 
     connector = aiohttp.TCPConnector(
@@ -3615,13 +3724,16 @@ async def validate_playlist_segments(segments):
         print("No Segments are Available\n")
     else:
         print(f"{available_segment_count} out of {len(all_segments)} Segments are Available. To recheck the segments select option 4 from the menu.\n")
-    
+
     return valid_segments
 
 
 def run_vod_recovery(streamer_name, video_id, timestamp):
     try:
         return asyncio.run(get_vod_urls(streamer_name, video_id, timestamp))
+    except KeyboardInterrupt:
+        print("\n\nExiting...")
+        exit_interrupted()
     except Exception as e:
         print(f"\n✖  Error during VOD recovery: {str(e)}")
         return None
@@ -3691,7 +3803,7 @@ def vod_recover(streamer_name, video_id, timestamp, tracker_url=None):
 
             print("\nSearching for different timestamps")
             vod_url = try_alternate_timestamps(streamer_name, video_id, timestamp, alternate_websites)
-            
+
             if vod_url:
                 return vod_url
 
@@ -3705,9 +3817,9 @@ def vod_recover(streamer_name, video_id, timestamp, tracker_url=None):
                     print("\033[91m \n✖  No datetime entered! \033[0m")
                     input("\nPress Enter to continue...")
                     return_to_main_menu()
-                
+
                 vod_url = run_vod_recovery(streamer_name, video_id, input_datetime)
-                
+
                 if vod_url:
                     return vod_url
 
@@ -3731,15 +3843,15 @@ def print_bulk_vod_options_menu(all_m3u8_links):
         print("\nFound M3U8 Links:")
         for idx, (video_id, link) in enumerate(all_m3u8_links, 1):
             print(f"{idx}. Video {video_id}: \033[92m{link}\033[0m")
-        
+
         print("\nOptions:")
         print("1. Download all VODs")
         print("2. Download specific VOD")
         print("3. Download or trim specific VOD")
         print("4. Return to main menu")
-        
+
         choice = input("\nSelect Option: ")
-        
+
         if choice in ["1", "2", "3", "4"]:
             return choice
         else:
@@ -3751,7 +3863,7 @@ def print_select_vod_menu(all_m3u8_links):
         print("\nSelect a VOD to download:")
         for idx, (video_id, link) in enumerate(all_m3u8_links, 1):
             print(f"{idx}. VOD {idx}: \033[92m{link}\033[0m")
-        
+
         try:
             vod_num = int(input("\nEnter the number of the VOD to download: "))
             if 1 <= vod_num <= len(all_m3u8_links):
@@ -3779,13 +3891,16 @@ def bulk_vod_recovery():
                 all_m3u8_links.append((video_id, processed_source))
             else:
                 print("No VODs found using the current domain list.")
+    except KeyboardInterrupt:
+        print("\n\nExiting...")
+        exit_interrupted()
     finally:
         loop.close()
-    
+
     if all_m3u8_links:
         while True:
             choice = print_bulk_vod_options_menu(all_m3u8_links)
-            
+
             if choice == "1":
                 for video_id, link in all_m3u8_links:
                     print(f"\nDownloading VOD {video_id}...")
@@ -3812,7 +3927,7 @@ def bulk_vod_recovery():
 
 
 def clip_recover(streamer, video_id, duration, tracker_url=None, prefetched_html=None):
-    valid_url_list = []
+    valid_clips = {}
 
     slugs = []
     if tracker_url:
@@ -3825,13 +3940,14 @@ def clip_recover(streamer, video_id, duration, tracker_url=None, prefetched_html
             print(f"\r\033[K Fetching clip {i}/{len(slugs)}: {slug[:50]}...", end="", flush=True)
             url = get_twitch_clip(slug, retries=2)
             if url:
-                valid_url_list.append(url)
-                print(f" \033[92m✔\033[0m", end="", flush=True)
+                valid_clips[slug] = url
+                print(" \033[92m✔\033[0m", end="", flush=True)
         print()
     else:
         print("No clips found! Returning to main menu.\n")
         return
 
+    valid_url_list = list(valid_clips.values())
     if valid_url_list:
         print()
         display_count = 3
@@ -3847,7 +3963,7 @@ def clip_recover(streamer, video_id, duration, tracker_url=None, prefetched_html
         for url in valid_url_list:
             write_text_file(url, get_log_filepath(streamer, video_id))
         if (read_config_by_key("settings", "AUTO_DOWNLOAD_CLIPS") or get_yes_no_choice("\nDo you want to download the recovered clips?")):
-            download_clips_gql(get_default_directory(), streamer, video_id, slugs, prefetched_urls=valid_url_list)
+            download_clips_gql(get_default_directory(), streamer, video_id, list(valid_clips.keys()), prefetched_urls=valid_clips)
         if read_config_by_key("settings", "REMOVE_LOG_FILE"):
             os.remove(get_log_filepath(streamer, video_id))
         else:
@@ -3933,12 +4049,19 @@ def parse_vod_csv_file(file_path):
     return vod_info_dict
 
 def merge_csv_files(csv_filename, directory_path):
-    csv_list = [file for file in os.listdir(directory_path) if file.endswith(".csv")]
+    merged_name = f"{csv_filename.title()}_MERGED.csv"
+    csv_list = [
+        file for file in os.listdir(directory_path)
+        if file.endswith(".csv") and file != merged_name
+    ]
     header_saved = False
-    with open(os.path.join(directory_path, f"{csv_filename.title()}_MERGED.csv"), "w", newline="", encoding="utf-8") as output_file:
+    with open(os.path.join(directory_path, merged_name), "w", newline="", encoding="utf-8") as output_file:
         writer = csv.writer(output_file)
         for file in csv_list:
             reader = read_csv_file(os.path.join(directory_path, file))
+            if not reader:
+                # Skip empty CSV files
+                continue
             header = reader[0]
             if not header_saved:
                 writer.writerow(header)
@@ -4001,22 +4124,22 @@ def bulk_clip_recovery():
             continue
 
         print(f"Found {len(slugs)} clip(s). Fetching download URLs...")
-        valid_urls = []
+        valid_clips = {}
         for i, slug in enumerate(slugs, 1):
             print(f"\r\033[K Fetching clip {i}/{len(slugs)}: {slug[:50]}...", end="", flush=True)
             url = get_twitch_clip(slug, retries=2)
             if url:
                 valid_counter += 1
-                valid_urls.append(url)
+                valid_clips[slug] = url
                 write_text_file(url, get_log_filepath(streamer_name, video_id))
-                print(f" \033[92m✔\033[0m", end="", flush=True)
+                print(" \033[92m✔\033[0m", end="", flush=True)
         print()
 
         print(f"\n\033[92m{valid_counter} Clip(s) Found\033[0m\n")
 
         if valid_counter != 0:
             if should_download:
-                download_clips_gql(get_default_directory(), streamer_name, video_id, slugs, prefetched_urls=valid_urls)
+                download_clips_gql(get_default_directory(), streamer_name, video_id, list(valid_clips.keys()), prefetched_urls=valid_clips)
                 os.remove(get_log_filepath(streamer_name, video_id))
             else:
                 if not should_keep_logs:
@@ -4036,7 +4159,7 @@ def download_clips_gql(directory, streamer_name, video_id, slugs, prefetched_url
     for i, slug in enumerate(slugs, 1):
         file_path = None
         try:
-            url = prefetched_urls[i - 1] if prefetched_urls and i - 1 < len(prefetched_urls) else get_twitch_clip(slug, retries=2)
+            url = (prefetched_urls or {}).get(slug) or get_twitch_clip(slug, retries=2)
             if not url:
                 print(f"Skipping {slug} (could not get URL)")
                 continue
@@ -4073,8 +4196,8 @@ def get_ffmpeg_path():
                 _cached_ffmpeg_path = "ffmpeg"
                 return _cached_ffmpeg_path
         except Exception:
-            pass 
-        
+            pass
+
         if os.path.exists(ffdl.ffmpeg_path):
             _cached_ffmpeg_path = ffdl.ffmpeg_path
             return _cached_ffmpeg_path
@@ -4160,14 +4283,14 @@ def update_yt_dlp():
 
 def get_short_filename(filename):
     base_name = os.path.splitext(os.path.basename(filename))[0]
-    
+
     if " - " in base_name:
         parts = base_name.split(" - ")
         if len(parts) >= 2:
             return f"{parts[0]} - {parts[1]}"
         else:
             return parts[0]
-    
+
     return base_name[:30] + "..." if len(base_name) > 30 else base_name
 
 
@@ -4185,32 +4308,40 @@ def format_file_size(n):
 
 
 def get_m3u8_duration(m3u8_source):
-    try:
-        total_duration = 0.0
-        
-        if m3u8_source.startswith(('http://', 'https://')):
-            response = requests.get(m3u8_source, timeout=30)
-            response.raise_for_status()
-            content = response.text
-            lines = content.splitlines()
-        else:
-            with open(m3u8_source, 'r', encoding='utf-8', errors='ignore') as file:
-                lines = file.readlines()
-        
-        for line in lines:
-            line = line.strip()
-            if line.startswith('#EXTINF:'):
-                # Extract duration from #EXTINF:duration,title
-                duration_str = line.split('#EXTINF:')[1].split(',')[0]
-                try:
-                    duration = float(duration_str)
-                    total_duration += duration
-                except ValueError:
-                    continue
-                    
-        return total_duration if total_duration > 0 else None
-    except Exception:
-        return None
+    return get_m3u8_live_and_duration(m3u8_source)[1]
+
+
+def get_m3u8_live_and_duration(m3u8_source):
+    is_remote = m3u8_source.startswith(('http://', 'https://'))
+    for attempt in range(2):
+        try:
+            if is_remote:
+                response = requests.get(m3u8_source, timeout=30)
+                response.raise_for_status()
+                lines = response.text.splitlines()
+            else:
+                with open(m3u8_source, 'r', encoding='utf-8', errors='ignore') as file:
+                    lines = file.read().splitlines()
+
+            is_live = True
+            total_duration = 0.0
+            for line in lines:
+                line = line.strip()
+                if line == '#EXT-X-ENDLIST':
+                    is_live = False
+                elif line.startswith('#EXTINF:'):
+                    duration_str = line.split('#EXTINF:')[1].split(',')[0]
+                    try:
+                        total_duration += float(duration_str)
+                    except ValueError:
+                        continue
+            duration = total_duration if total_duration > 0 else None
+            return is_live, duration
+        except Exception:
+            if attempt < 1 and is_remote:
+                time.sleep(1)
+                continue
+    return False, None
 
 
 def seconds_to_time_str(seconds):
@@ -4231,10 +4362,10 @@ def calculate_slice_duration(start_time, end_time):
             minutes = int(parts[1])
             seconds = int(parts[2])
             return hours * 3600 + minutes * 60 + seconds
-        
+
         start_seconds = time_to_seconds(start_time)
         end_seconds = time_to_seconds(end_time)
-        
+
         return end_seconds - start_seconds if end_seconds > start_seconds else None
     except Exception:
         return None
@@ -4244,17 +4375,18 @@ def handle_progress_bar(command, output_filename, m3u8_source, start_time=None, 
     process = None
     try:
         short_title = get_short_filename(output_filename)
-        
+
         live_progress = False
         if start_time and end_time:
             duration_override = calculate_slice_duration(start_time, end_time)
         else:
-            if is_m3u8_live(m3u8_source):
+            is_live, duration = get_m3u8_live_and_duration(m3u8_source)
+            if is_live:
                 live_progress = True
                 duration_override = None
             else:
-                duration_override = get_m3u8_duration(m3u8_source)
-        
+                duration_override = duration
+
         try:
             if "-y" in command:
                 out_idx = command.index("-y") + 1
@@ -4279,6 +4411,8 @@ def handle_progress_bar(command, output_filename, m3u8_source, start_time=None, 
             pbar = tqdm(total=100, position=0, desc=short_title, leave=None, colour="blue", unit="%", bar_format="{l_bar}{bar}| {percentage:.1f}/100%{postfix}")
 
         current_seconds = 0
+        last_size_check = 0.0
+        cached_size_str = "0 B"
         with pbar:
             while True:
                 if process.stdout is None:
@@ -4310,13 +4444,18 @@ def handle_progress_bar(command, output_filename, m3u8_source, start_time=None, 
                     current_time_str = seconds_to_time_str(current_seconds)
                     total_time_str = seconds_to_time_str(duration_override)
 
-                size_str = "0 B"
-                try:
-                    file_path = os.path.normpath(output_path_cmd)
-                    if os.path.exists(file_path):
-                        size_str = format_file_size(os.path.getsize(file_path))
-                except Exception:
-                    pass
+                now = time.monotonic()
+                if now - last_size_check >= 0.5:
+                    last_size_check = now
+                    try:
+                        file_path = os.path.normpath(output_path_cmd)
+                        if os.path.exists(file_path):
+                            cached_size_str = format_file_size(os.path.getsize(file_path))
+                        else:
+                            cached_size_str = "0 B"
+                    except Exception:
+                        pass
+                size_str = cached_size_str
 
                 if duration_override:
                     postfix_str = f"[{current_time_str} / {total_time_str}] • {size_str}"
@@ -4528,7 +4667,7 @@ def download_m3u8_video_url_slice(m3u8_link, output_filename, video_start_time, 
     downloader = get_default_downloader()
 
     if downloader == "ffmpeg":
-        
+
         command = [
             get_ffmpeg_path(),
             "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
@@ -4537,13 +4676,13 @@ def download_m3u8_video_url_slice(m3u8_link, output_filename, video_start_time, 
             "-stats",
             "-live_start_index", "0",
             "-ss", video_start_time,
-            "-to", video_end_time, 
+            "-to", video_end_time,
             "-i", m3u8_link,
             "-c", "copy",
             "-f", get_ffmpeg_format(get_default_video_format()),
             "-y", output_path,
         ]
-    elif downloader == "yt-dlp":
+    else:
         command = [
             get_yt_dlp_path(),
             m3u8_link,
@@ -4574,12 +4713,12 @@ def download_m3u8_video_url_slice(m3u8_link, output_filename, video_start_time, 
         return False
 
 
-def download_m3u8_video_file(m3u8_file_path, output_filename):    
+def download_m3u8_video_file(m3u8_file_path, output_filename):
     output_path = os.path.normpath(os.path.join(get_default_directory(), output_filename))
     handle_file_already_exists(output_path)
 
     downloader = get_default_downloader()
-    
+
     if downloader == "yt-dlp":
         if os.name == 'nt' and m3u8_file_path.startswith('\\\\'):
             m3u8_file_path = 'file://' + m3u8_file_path.replace('\\', '/')
@@ -4599,7 +4738,7 @@ def download_m3u8_video_file(m3u8_file_path, output_filename):
             "-f", get_ffmpeg_format(get_default_video_format()),
             "-y", output_path,
         ]
-    elif downloader == "yt-dlp":
+    else:
         command = [
             get_yt_dlp_path(),
             "--enable-file-urls",
@@ -4735,17 +4874,17 @@ def get_twitch_channel_from_url(twitch_url):
 
 def handle_live_recording_fallback(channel_name, command, output_path):
     print("\033[94m\nVod Storage for this stream is likely disabled, searching for stream M3U8...\033[0m")
-    
+
     vod_id, created_at_iso, started_at_iso = fetch_stream_data(channel_name)
     datetime_iso = created_at_iso or started_at_iso
-    
+
     if not datetime_iso:
         return False
-        
+
     formatted = format_iso_datetime(datetime_iso)
     if not formatted:
         return False
-        
+
     m3u8_source = vod_recover(channel_name, vod_id, formatted)
     if m3u8_source:
         m3u8_source = process_m3u8_configuration(m3u8_source)
@@ -4755,13 +4894,13 @@ def handle_live_recording_fallback(channel_name, command, output_path):
             print(f"\n\033[92m\u2713 Live recording saved to {os.path.join(get_default_directory(), vod_filename)}\033[0m\n")
             input("Press Enter to continue...")
             return True
-    
+
     print("\033[91m \n✖  Unable to record stream from the beginning! \033[0m")
-    
+
     if get_yes_no_choice("Try to record from the current point?"):
         if "--live-from-start" in command:
             command.remove("--live-from-start")
-        
+
         try:
             subprocess.run(command, check=True)
             print(f"\n\033[92m\u2713 Live recording saved to {output_path}\033[0m\n")
@@ -4777,13 +4916,13 @@ def handle_live_recording_fallback(channel_name, command, output_path):
 def record_live_from_start(twitch_url=None):
     if not twitch_url:
         twitch_url = print_get_twitch_url_or_name_menu()
-    
+
     if not is_twitch_livestream_url(twitch_url):
         return twitch_recover(twitch_url)
-    
+
     channel_name = get_twitch_channel_from_url(twitch_url)
     from_start = get_yes_no_choice("Download from the start?")
-    
+
     output_filename = f"{channel_name} - Live - {datetime.now().strftime('%Y-%m-%d %H-%M-%S')}{get_default_video_format()}"
 
     output_path = os.path.normpath(os.path.join(get_default_directory(), output_filename))
@@ -4798,9 +4937,9 @@ def record_live_from_start(twitch_url=None):
     custom_options = get_yt_dlp_custom_options(is_live=True)
     if custom_options:
         command.extend(custom_options)
-    
+
     print("\nCommand: " + " ".join(command) + "\n")
-    
+
     try:
         subprocess.run(command, check=True)
         print(f"\n\033[92m✓ Live recording saved to {output_path}\033[0m\n")
@@ -4890,7 +5029,7 @@ def get_VLC_Location():
             + [
                 "/Applications/VLC.app/Contents/MacOS/VLC",  # macOS default
                 # Linux locations
-                "/usr/bin/vlc",  
+                "/usr/bin/vlc",
                 "/usr/local/bin/vlc",
                 # Extra locations of other players
                 "C:/Program Files/MPC-HC/mpc-hc64.exe",
@@ -5277,12 +5416,16 @@ def generate_m3u8_from_segments(base_url, segment_duration=10.0):
     chunk_ext = ".ts"
 
     thread_local = threading.local()
+    created_sessions = []
+    sessions_lock = threading.Lock()
 
     def get_probe_session():
         session = getattr(thread_local, "session", None)
         if session is None:
             session = requests.Session()
             thread_local.session = session
+            with sessions_lock:
+                created_sessions.append(session)
         return session
 
     # Probe a single segment index and return the best available variant.
@@ -5334,14 +5477,22 @@ def generate_m3u8_from_segments(base_url, segment_duration=10.0):
 
     segment_types = {}
     failed_probes = []
-    with ThreadPoolExecutor(max_workers=50) as executor:
-        futures = {executor.submit(probe_variant, i): i for i in range(last_segment + 1)}
-        for future in as_completed(futures):
-            n = futures[future]
-            result = future.result()
-            if result is None:
-                failed_probes.append(n)
-            segment_types[n] = result or "plain"
+    try:
+        with ThreadPoolExecutor(max_workers=50) as executor:
+            futures = {executor.submit(probe_variant, i): i for i in range(last_segment + 1)}
+            for future in as_completed(futures):
+                n = futures[future]
+                result = future.result()
+                if result is None:
+                    failed_probes.append(n)
+                segment_types[n] = result or "plain"
+    finally:
+        # Close per-thread sessions to release pooled connections.
+        for session in created_sessions:
+            try:
+                session.close()
+            except Exception:
+                pass
 
     if failed_probes:
         failed_probes.sort()
@@ -5390,7 +5541,7 @@ def fetch_twitch_data(vod_id, retries=3, delay=5):
             res = requests.post(
                 "https://gql.twitch.tv/gql",
                 json={
-                    "query": "query($id: ID!) { video(id: $id) { title broadcastType createdAt seekPreviewsURL owner { login } } }",
+                    "query": "query($id: ID!) { video(id: $id) { title broadcastType createdAt lengthSeconds seekPreviewsURL owner { login } } }",
                     "variables": {"id": str(vod_id)},
                 },
                 headers={
@@ -5423,7 +5574,7 @@ def get_vod_or_highlight_url(vod_id):
 
         if data is None:
             return None, None, None
-        
+
         vod_data = data.get("data", {}).get("video")
         if vod_data is None:
             return None, None, None
@@ -5436,14 +5587,14 @@ def get_vod_or_highlight_url(vod_id):
             current_url = urlparse(seek_url)
             domain = current_url.netloc
             paths = current_url.path.split("/")
-            
+
             storyboards_segments = [i for i in paths if "storyboards" in i]
             if not storyboards_segments:
                 return None, None, None
-            
+
             storyboards_idx = paths.index(storyboards_segments[0])
             vod_special_id = paths[storyboards_idx - 1]
-            
+
             old_vods_date = datetime.strptime("2023-02-10", "%Y-%m-%d")
             created_date = datetime.strptime(vod_data["createdAt"], "%Y-%m-%dT%H:%M:%SZ")
 
@@ -5486,7 +5637,7 @@ def get_vod_or_highlight_url(vod_id):
         except (ValueError, IndexError, KeyError) as e:
             return None, None, None
 
-    return response.url, None, None
+    return (response.url if response is not None else None), None, None
 
 
 def twitch_recover(link=None):
@@ -5496,7 +5647,7 @@ def twitch_recover(link=None):
         if CLI_MODE:
             return record_live_cli(url, CLI_DOWNLOAD_FROM_START)
         return record_live_menu(url)
-    
+
     vod_id = extract_id_from_url(url)
     url, title, stream_datetime = get_vod_or_highlight_url(vod_id)
 
@@ -5547,28 +5698,38 @@ def get_twitch_clip(clip_slug, retries=3):
         }
     ]
     headers = {"Client-Id": "ue6666qo983tsx6so1t0vnawi233wa"}
-    
+
     for attempt in range(retries):
         try:
             response_endpoint = requests.post(url_endpoint, json=data, headers=headers, timeout=30)
             response_endpoint.raise_for_status()
             response = response_endpoint.json()
 
-            if "error" in response or "errors" in response:
-                raise ValueError(response.get("message", "Unable to get clip!"))
+            payload = response[0] if isinstance(response, list) and response else response
+            if not isinstance(payload, dict) or payload.get("errors") or payload.get("error"):
+                raise ValueError("Unable to get clip!")
 
-            playback_access_token = response[0]["data"]["clip"]["playbackAccessToken"]
+            clip = (payload.get("data") or {}).get("clip")
+            if not clip:
+                # Clip was deleted or the slug is invalid
+                return None
+
+            playback_access_token = clip.get("playbackAccessToken")
+            video_qualities = clip.get("videoQualities") or []
+            if not playback_access_token or not video_qualities:
+                return None
+
             url = (
-                response[0]["data"]["clip"]["videoQualities"][0]["sourceURL"]
+                video_qualities[0]["sourceURL"]
                 + "?sig=" + playback_access_token["signature"]
                 + "&token=" + requests.utils.quote(playback_access_token["value"])
             )
             return url
 
-        except (requests.exceptions.RequestException, ValueError):
-            print("\nRetrying...")
+        except (requests.exceptions.RequestException, ValueError, KeyError, TypeError, IndexError):
             if attempt < retries - 1:
-                time.sleep(3) 
+                print("\nRetrying...")
+                time.sleep(3)
 
     print("\n✖  Unable to get clip! Check the URL and try again.\n")
     if CLI_MODE:
@@ -5610,6 +5771,122 @@ def handle_twitch_clip(clip_url):
 def validate_cli_time(value, label):
     if value and not re.match(r"^\d{2}:\d{2}:\d{2}$", value):
         raise SystemExit(f"Error: {label} must be in HH:MM:SS format.")
+
+
+def format_duration_hms(total_seconds):
+    total_seconds = int(total_seconds)
+    hours, remainder = divmod(total_seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def collect_stream_metadata(args):
+    meta = {
+        "streamer": None,
+        "video_id": None,
+        "title": None,
+        "stream_datetime": None,
+        "duration_seconds": None,
+        "duration": None,
+        "tracker_duration_minutes": None,
+        "available_qualities": None,
+        "m3u8_url": None,
+    }
+
+    m3u8_url = (getattr(args, "m3u8", None) or "").strip()
+    url = (args.url or "").strip()
+
+    if m3u8_url:
+        if not m3u8_url.startswith(("http://", "https://")):
+            m3u8_url = "https://" + m3u8_url
+        meta["m3u8_url"] = m3u8_url
+        try:
+            meta["streamer"] = parse_streamer_from_m3u8_link(m3u8_url)
+            meta["video_id"] = parse_video_id_from_m3u8_link(m3u8_url)
+        except Exception:
+            pass
+    else:
+        if not url.startswith("https://"):
+            url = "https://" + url
+
+        if "twitch.tv" in url:
+            if is_twitch_livestream_url(url):
+                meta["error"] = "Live streams are not supported for --metadata."
+                return meta
+
+            vod_id = extract_id_from_url(url)
+            meta["video_id"] = vod_id
+
+            data = fetch_twitch_data(vod_id)
+            vod_data = ((data or {}).get("data") or {}).get("video") or {}
+            meta["title"] = vod_data.get("title")
+            meta["streamer"] = (vod_data.get("owner") or {}).get("login")
+            if vod_data.get("createdAt"):
+                meta["stream_datetime"] = format_iso_datetime(vod_data["createdAt"])
+            if vod_data.get("lengthSeconds"):
+                meta["duration_seconds"] = vod_data["lengthSeconds"]
+
+            resolved_url, title, _ = get_vod_or_highlight_url(vod_id)
+            if title and not meta["title"]:
+                meta["title"] = title
+            if not resolved_url:
+                meta["error"] = "Unable to resolve VOD m3u8 URL."
+                return meta
+            meta["m3u8_url"] = resolved_url
+        else:
+            if "streamscharts" in url:
+                streamer, video_id = parse_streamscharts_url(url)
+                stream_datetime, source_duration = parse_datetime_streamscharts(url)
+            elif "twitchtracker" in url:
+                streamer, video_id = parse_twitchtracker_url(url)
+                stream_datetime, source_duration = parse_datetime_twitchtracker(url)
+            elif "sullygnome" in url:
+                url = re.sub(r"/\d+/", "/", url)
+                streamer, video_id = parse_sullygnome_url(url)
+                stream_datetime, source_duration = parse_datetime_sullygnome(url)
+            else:
+                meta["error"] = "URL not supported. Please provide a Twitch/TwitchTracker/Streamscharts/SullyGnome URL."
+                return meta
+
+            meta["streamer"] = streamer
+            meta["video_id"] = video_id
+            meta["stream_datetime"] = stream_datetime
+            meta["tracker_duration_minutes"] = source_duration
+
+            if not stream_datetime:
+                meta["error"] = "Unable to determine stream datetime; cannot resolve m3u8."
+                return meta
+
+            resolved_url = run_vod_recovery(streamer, video_id, stream_datetime)
+            if not resolved_url:
+                meta["error"] = "Unable to recover m3u8 URL for this VOD."
+                return meta
+            meta["m3u8_url"] = resolved_url
+
+    if meta["m3u8_url"]:
+        m3u8_minutes = return_m3u8_duration(meta["m3u8_url"])
+        if m3u8_minutes:
+            meta["duration_seconds"] = m3u8_minutes * 60
+        valid_resolutions, _, _ = probe_available_qualities(meta["m3u8_url"])
+        meta["available_qualities"] = valid_resolutions
+
+    if meta["duration_seconds"]:
+        meta["duration"] = format_duration_hms(meta["duration_seconds"])
+
+    return meta
+
+
+def print_metadata_cli(args):
+    with contextlib.redirect_stdout(sys.stderr):
+        try:
+            meta = collect_stream_metadata(args)
+        except SystemExit:
+            raise
+        except Exception as e:
+            meta = {"error": f"Unable to collect metadata: {e}"}
+    print(json.dumps(meta, indent=2))
+    if meta.get("error"):
+        sys.exit(1)
 
 
 def download_url_cli(args):
@@ -5731,6 +6008,10 @@ def download_m3u8_cli(args):
         m3u8_url = "https://" + m3u8_url
 
     print("Processing URL...")
+    if getattr(args, "quality", None):
+        m3u8_url = return_supported_qualities(m3u8_url)
+        if not m3u8_url:
+            raise SystemExit("Error: Unable to determine quality for M3U8 URL.")
     m3u8_source = process_m3u8_configuration(m3u8_url)
     if not m3u8_source:
         raise SystemExit("Error: Unable to prepare M3U8 source.")
@@ -5751,7 +6032,7 @@ def download_m3u8_cli(args):
         raise SystemExit("Error: Download failed.")
 
 
-def fetch_stream_data(channel_name: str, vod_id: str = None):
+def fetch_stream_data(channel_name: str, vod_id=None):
     try:
         if vod_id:
             query = """
@@ -5820,7 +6101,7 @@ def fetch_stream_data(channel_name: str, vod_id: str = None):
                 vod_node = (edge or {}).get("node") or {}
                 if (vod_node.get("id") or None) == vod_id:
                     return vod_id, vod_node.get("createdAt"), vod_node.get("publishedAt")
-                
+
                 preview_url = vod_node.get("previewThumbnailURL") or ""
                 animated_url = vod_node.get("animatedPreviewURL") or ""
                 if (preview_url and vod_id in preview_url) or (animated_url and vod_id in animated_url):
@@ -5833,7 +6114,7 @@ def fetch_stream_data(channel_name: str, vod_id: str = None):
             return stream_id, stream_created_at, None
         if last_broadcast_id and last_broadcast_started_at:
             return last_broadcast_id, None, last_broadcast_started_at
-        
+
         return None, None, None
     except Exception as e:
         print(f"Error fetching stream data: {e}")
@@ -5841,7 +6122,7 @@ def fetch_stream_data(channel_name: str, vod_id: str = None):
 
 
 def get_stream_datetime(url: str):
-    try:    
+    try:
         channel_name = None
         vod_id = None
         if "twitchtracker.com" not in url:
@@ -5849,7 +6130,7 @@ def get_stream_datetime(url: str):
         else:
             converted_url = url
 
-        url_match = re.search(r"twitchtracker\.com/([^/\s]+)/streams(?:/(\d+))?", converted_url, re.IGNORECASE)
+        url_match = re.search(r"twitchtracker\.com/([^/\s]+)/streams(?:/(\d+))?", converted_url or "", re.IGNORECASE)
         if url_match:
             channel_name = url_match.group(1)
             vod_id = url_match.group(2) if url_match.lastindex and url_match.lastindex >= 2 else None
@@ -5858,7 +6139,7 @@ def get_stream_datetime(url: str):
             return None, None
 
         broadcast_id, created_at_iso, started_at_iso = fetch_stream_data(channel_name, vod_id)
-        
+
         if not broadcast_id and not created_at_iso:
             return None, None
 
@@ -5874,7 +6155,7 @@ def get_stream_datetime(url: str):
 
 def run_vod_recover():
     print("\nWELCOME TO VOD RECOVERY!")
-    
+
     menu = 0
     while menu < 50:
         print()
@@ -5883,7 +6164,10 @@ def run_vod_recover():
             if menu == 1:
                 vod_mode = print_video_mode_menu()
                 if vod_mode == 1:
-                    link, stream_datetime = website_vod_recover()
+                    recovered = website_vod_recover()
+                    if not isinstance(recovered, tuple) or len(recovered) != 2:
+                        continue
+                    link, stream_datetime = recovered
                     handle_download_menu(link, stream_datetime=stream_datetime)
                 elif vod_mode == 2:
                     manual_vod_recover()
@@ -6008,10 +6292,27 @@ if __name__ == "__main__":
     parser.add_argument("--clip", dest="clip_url", help="Download Twitch clip by URL")
     parser.add_argument("--start", dest="start_time", help="Trim start time HH:MM:SS for VOD download")
     parser.add_argument("--end", dest="end_time", help="Trim end time HH:MM:SS for VOD download")
+    parser.add_argument("--quality", dest="quality", help="Video quality for VOD download (e.g. 1080p60, 720p60, audio_only, source, best)")
+    parser.add_argument("--metadata", dest="metadata", action="store_true", help="Print stream metadata as JSON and exit (use with --url or --m3u8)")
     parser.add_argument("--watch", dest="watch", action="store_true", help="Open the stream in VLC instead of downloading")
     parser.add_argument("--from-start", dest="from_start", action="store_true", help="Attempt to record live channel from the beginning")
 
     args = parser.parse_args()
+
+    if args.quality:
+        quality_arg = args.quality.strip().lower()
+        if quality_arg not in RESOLUTIONS and quality_arg not in ("best", "source"):
+            parser.error(f"--quality must be one of: {', '.join(RESOLUTIONS)}, best, source")
+        CLI_QUALITY = quality_arg
+
+    if args.metadata:
+        if args.clip_url or args.start_time or args.end_time or args.watch or args.from_start:
+            parser.error("--metadata cannot be combined with --clip, --start, --end, --watch or --from-start")
+        if not (args.url or getattr(args, "m3u8", None)):
+            parser.error("--metadata requires --url or --m3u8")
+        CLI_MODE = True
+        print_metadata_cli(args)
+        sys.exit(0)
 
     if any([args.url, args.clip_url, getattr(args, "m3u8", None)]):
         try:
