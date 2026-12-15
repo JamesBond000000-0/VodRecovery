@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 
 import twitch_transcribe as tt
@@ -32,3 +33,36 @@ def test_build_txt_and_srt():
     srt = tt.build_srt(segments)
     assert "1\n00:00:12,340 --> 00:00:30,000\nこんにちは\n" in srt
     assert "2\n00:00:30,000 --> 00:00:45,500\n世界\n" in srt
+
+
+def test_wav_roundtrip(tmp_path):
+    path = tmp_path / "a.wav"
+    samples = np.array([0.0, 0.5, -0.5, 1.0], dtype=np.float32)
+    tt.write_wav(path, samples)
+    loaded = tt.read_wav_samples(path)
+    assert loaded.dtype == np.float32
+    assert np.allclose(loaded, samples, atol=1e-4)
+
+
+def test_vad_silence_only():
+    assert tt.detect_speech_segments(np.zeros(16000 * 3, dtype=np.float32)) == []
+
+
+def test_vad_finds_tone():
+    samples = np.concatenate([
+        np.zeros(16000, dtype=np.float32),
+        (0.5 * np.sin(2 * np.pi * 440 * np.arange(16000) / 16000)).astype(np.float32),
+        np.zeros(16000, dtype=np.float32),
+    ])
+    segments = tt.detect_speech_segments(samples)
+    assert len(segments) == 1
+    start, end = segments[0]
+    assert start <= 1.0 and end >= 2.0
+
+
+def test_vad_splits_long_audio_at_max_50s():
+    samples = (0.5 * np.sin(2 * np.pi * 440 * np.arange(16000 * 60) / 16000)).astype(np.float32)
+    segments = tt.detect_speech_segments(samples)
+    assert len(segments) >= 2
+    assert all(end - start <= 50.0 + 1e-6 for start, end in segments)
+    assert sum(end - start for start, end in segments) >= 58.0
