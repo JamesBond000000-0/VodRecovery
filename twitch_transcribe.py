@@ -22,9 +22,16 @@ from pathlib import Path
 
 import numpy as np
 
+try:
+    from huggingface_hub import snapshot_download
+except ImportError:  # モデル取得時まで遅延させたい場合のフォールバック
+    snapshot_download = None
+
 SAMPLE_RATE = 16000
 FRAME_MS = 20
 MIN_SEGMENT_SECONDS = 0.09
+MODEL_REPO_ID = "Parakeet-Inc/kanaria"
+MODEL_REVISION = "v1.0"
 
 
 def format_hms(seconds: float) -> str:
@@ -560,3 +567,121 @@ def decode_hls_to_wav(module, playlist_path, wav_path, validate: bool = True, wo
     if stats["missing"]:
         print(f"{stats['missing']} 個のセグメントが欠損していたため無音で埋めました。")
     return stats
+
+
+def clean_token_text(tokens: list[str]) -> str:
+    """RNN-T のトークン列を表示用テキストにする。"""
+    return "".join(tokens).replace("▁", " ").strip()
+
+
+def compute_fbank(samples: np.ndarray) -> np.ndarray:
+    """16 kHz モノラル波形から 80 次元 fbank を作る(公式サンプル準拠)。"""
+    import kaldi_native_fbank as knf
+
+    samples = np.asarray(samples, dtype=np.float32)
+    options = knf.FbankOptions()
+    options.frame_opts.samp_freq = SAMPLE_RATE
+    options.frame_opts.frame_length_ms = 25
+    options.frame_opts.frame_shift_ms = 10
+    options.frame_opts.dither = 0
+    options.frame_opts.snip_edges = False
+    options.frame_opts.window_type = "povey"
+    options.frame_opts.preemph_coeff = 0.97
+    options.mel_opts.num_bins = 80
+    options.mel_opts.low_freq = 20
+    options.mel_opts.high_freq = 7600
+
+    fbank = knf.OnlineFbank(options)
+    fbank.accept_waveform(SAMPLE_RATE, samples.tolist())
+    fbank.input_finished()
+    return np.asarray(
+        [fbank.get_frame(i) for i in range(fbank.num_frames_ready)], dtype=np.float32
+    )
+
+
+def ensure_model_files(model_dir, encoder: str = "q8") -> Path:
+    """Kanaria の ONNX 一式を取得し、onnx ディレクトリを返す。"""
+    if snapshot_download is None:
+        raise RuntimeError("huggingface_hub が必要です: pip install huggingface_hub")
+    model_dir = Path(model_dir)
+    model_dir.mkdir(parents=True, exist_ok=True)
+    encoder_file = "onnx/v1_0/encoder.q8.onnx" if encoder == "q8" else "onnx/v1_0/encoder.onnx"
+    allow_patterns = [
+        encoder_file,
+        "onnx/v1_0/decoder.onnx",
+        "onnx/v1_0/joiner.onnx",
+        "onnx/v1_0/tokens.txt",
+        "onnx/v1_0/model.json",
+    ]
+    snapshot_download(
+        repo_id=MODEL_REPO_ID,
+        revision=MODEL_REVISION,
+        local_dir=str(model_dir),
+        allow_patterns=allow_patterns,
+    )
+    return model_dir / "onnx" / "v1_0"
+
+
+def greedy_decode(encoder_out: np.ndarray, length: int, decoder_fn, joiner_fn, id_to_token: dict[int, str]) -> str:
+    """RNN-T の貪欲デコード。blank=0、context は2トークン。"""
+    context = np.array([[-1, 0]], dtype=np.int64)
+    decoder_out = decoder_fn(context)
+    tokens = []
+    for index in range(length):
+        logits = np.asarray(joiner_fn(encoder_out[:, index:index + 1, :], decoder_out)).reshape(-1)
+        token = int(np.argmax(logits))
+        if token != 0:
+            tokens.append(id_to_token.get(token, ""))
+            context[0] = [context[0, 1], token]
+            decoder_out = decoder_fn(context)
+    return clean_token_text(tokens)
+
+
+class KanariaASR:
+    """Kanaria ONNX モデル。セッションは生成時に1回だけ作る。"""
+
+    def __init__(self, onnx_dir, encoder: str = "q8", threads: int = 4):
+        import onnxruntime as ort
+
+        onnx_dir = Path(onnx_dir)
+        encoder_file = "encoder.q8.onnx" if encoder == "q8" else "encoder.onnx"
+
+        encoder_options = ort.SessionOptions()
+        encoder_options.intra_op_num_threads = threads
+        small_options = ort.SessionOptions()
+        small_options.intra_op_num_threads = 1
+        providers = ["CPUExecutionProvider"]
+        self.encoder = ort.InferenceSession(str(onnx_dir / encoder_file), encoder_options, providers=providers)
+        self.decoder = ort.InferenceSession(str(onnx_dir / "decoder.onnx"), small_options, providers=providers)
+        self.joiner = ort.InferenceSession(str(onnx_dir / "joiner.onnx"), small_options, providers=providers)
+
+        self.id_to_token = {}
+        tokens_text = (onnx_dir / "tokens.txt").read_text(encoding="utf-8")
+        for line in tokens_text.splitlines():
+            if not line.strip():
+                continue
+            token, index = line.rsplit(" ", 1)
+            self.id_to_token[int(index)] = token
+
+    def transcribe(self, samples: np.ndarray) -> str:
+        features = compute_fbank(samples)
+        if features.size == 0:
+            return ""
+        frames, lengths = self.encoder.run(
+            ["encoder_out", "encoder_out_lens"],
+            {
+                "x": features[None],
+                "x_lens": np.array([len(features)], dtype=np.int64),
+            },
+        )
+
+        def decoder_fn(context):
+            return self.decoder.run(["decoder_out"], {"y": context})[0]
+
+        def joiner_fn(encoder_step, decoder_out):
+            step = np.asarray(encoder_step).reshape(1, -1)
+            return self.joiner.run(
+                ["logit"], {"encoder_out": step, "decoder_out": decoder_out}
+            )[0]
+
+        return greedy_decode(frames, int(lengths[0]), decoder_fn, joiner_fn, self.id_to_token)

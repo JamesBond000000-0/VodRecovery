@@ -224,3 +224,38 @@ def test_build_ffmpeg_command(tmp_path):
     cmd = tt.build_ffmpeg_command("ffmpeg", tmp_path / "p.m3u8", tmp_path / "o.wav")
     assert cmd[0] == "ffmpeg"
     assert "-vn" in cmd and "16000" in cmd
+
+
+def test_clean_token_text():
+    assert tt.clean_token_text(["▁こんにちは", "▁世界", "。"]) == "こんにちは 世界。"
+
+
+def test_greedy_decode_uses_blank_and_context():
+    id_to_token = {0: "<blank>", 1: "▁あ", 2: "い"}
+    joiner_outputs = iter([
+        np.array([0.0, 1.0, 0.0]),
+        np.array([1.0, 0.0, 0.0]),
+        np.array([0.0, 0.0, 1.0]),
+    ])
+    joiner_fn = lambda enc, dec: next(joiner_outputs)
+    decoder_fn = lambda ctx: np.array([[ctx[0, 1], 0]])
+    text = tt.greedy_decode(np.zeros((1, 3, 4), dtype=np.float32), 3, decoder_fn, joiner_fn, id_to_token)
+    assert text == "あい"
+
+
+def test_ensure_model_files_patterns(tmp_path, monkeypatch):
+    calls = {}
+    def fake_download(**kwargs):
+        calls.update(kwargs)
+        return str(tmp_path / "kanaria")
+    monkeypatch.setattr(tt, "snapshot_download", fake_download)
+    out = tt.ensure_model_files(tmp_path / "kanaria", "q8")
+    assert out == tmp_path / "kanaria" / "onnx" / "v1_0"
+    assert "onnx/v1_0/encoder.q8.onnx" in calls["allow_patterns"]
+    assert calls["revision"] == "v1.0"
+
+
+def test_compute_fbank_shape():
+    pytest.importorskip("kaldi_native_fbank")
+    features = tt.compute_fbank(np.zeros(16000, dtype=np.float32))
+    assert features.shape == (100, 80)
