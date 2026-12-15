@@ -1315,6 +1315,7 @@ def write_text_file(input_text, destination_path):
 
 def write_m3u8_to_file(m3u8_link, destination_path, max_retries=5):
     attempt = 0
+    last_error = None
     while attempt < max_retries:
         try:
             response = requests.get(m3u8_link, timeout=30)
@@ -1346,11 +1347,13 @@ def write_m3u8_to_file(m3u8_link, destination_path, max_retries=5):
                     with open(destination_path, "w", encoding="utf-8") as m3u8_file:
                         m3u8_file.write(absolute_m3u8)
                     return destination_path
-        except Exception:
-            pass
+            else:
+                last_error = f"HTTP {response.status_code}"
+        except Exception as error:
+            last_error = error
         attempt += 1
         time.sleep(1)
-    raise Exception(f"Failed to write M3U8 after {max_retries} attempts.")
+    raise Exception(f"Failed to write M3U8 after {max_retries} attempts: {last_error}")
 
 
 def ensure_absolute_uri(uri: str, base_link: str) -> str:
@@ -1677,12 +1680,12 @@ def bulk_vod_recovery_from_folder():
                 print("  ✓ M3U8 Link Found. Processing configuration...")
                 try:
                     final_m3u8_source = process_m3u8_configuration(m3u8_link, force_file_output=True)
-                    print(f"  ✓ Success: VOD ID {video_id}")
                 except Exception as e:
                     print(f"  ✖ Error during processing (unmute/check): {e}")
                     final_m3u8_source = None
 
-                if final_m3u8_source:
+                if final_m3u8_source and has_local_playlist(final_m3u8_source):
+                    print(f"  ✓ Success: VOD ID {video_id}")
                     success_item = {'streamer': streamer_name, 'vod_id': video_id, 'timestamp': timestamp, 'm3u8': final_m3u8_source}
                     session_successful_recoveries.append(success_item)
                     append_to_success_log(success_item)
@@ -3556,6 +3559,13 @@ def check_if_unmuted_is_playable(m3u8_source):
         return False
 
 
+def has_local_playlist(path):
+    try:
+        return bool(path) and os.path.isfile(path) and os.path.getsize(path) > 0
+    except OSError:
+        return False
+
+
 def process_m3u8_configuration(m3u8_link, skip_check=False, force_file_output=False):
     try:
         vod_id = parse_video_id_from_m3u8_link(m3u8_link)
@@ -3575,11 +3585,12 @@ def process_m3u8_configuration(m3u8_link, skip_check=False, force_file_output=Fa
     check_segments = read_config_by_key("settings", "CHECK_SEGMENTS") and not skip_check
 
     playlist_segments = []
+    local_playlist_path = None
     # Folder bulk recovery needs the local playlist written by
     # get_all_playlist_segments(), even when segment checking is disabled.
     if check_segments or force_file_output:
         try:
-            playlist_segments = get_all_playlist_segments(m3u8_link)
+            playlist_segments, local_playlist_path = get_all_playlist_segments(m3u8_link, return_path=True)
         except Exception as e:
             print(f"\n\033[93m  Could not fetch playlist segments: {e}\033[0m")
 
@@ -3592,11 +3603,11 @@ def process_m3u8_configuration(m3u8_link, skip_check=False, force_file_output=Fa
                 m3u8_source = get_vod_filepath(parse_streamer_from_m3u8_link(m3u8_link),parse_video_id_from_m3u8_link(m3u8_link),)
             except Exception:
                 m3u8_source = os.path.join(get_default_directory(), f"vod_{vod_id}.m3u8")
-            is_playable = check_if_unmuted_is_playable(m3u8_source)
-            if is_playable:
+            if check_if_unmuted_is_playable(m3u8_source):
                 return m3u8_source
-            else:
-                return m3u8_link
+            if force_file_output:
+                raise RuntimeError(f"Unmuted playlist is not playable for {m3u8_link}")
+            return m3u8_link
         else:
             m3u8_source = m3u8_link
     else:
@@ -3625,10 +3636,16 @@ def process_m3u8_configuration(m3u8_link, skip_check=False, force_file_output=Fa
             print("Segment validation timed out. Continuing without validation...")
         except Exception as e:
             print(f"Segment validation failed: {e}. Continuing without validation...")
+    if force_file_output:
+        if has_local_playlist(m3u8_source):
+            return m3u8_source
+        if has_local_playlist(local_playlist_path):
+            return local_playlist_path
+        raise RuntimeError(f"Could not write a local playlist for {m3u8_link}")
     return m3u8_source
 
 
-def get_all_playlist_segments(m3u8_link):
+def get_all_playlist_segments(m3u8_link, return_path=False):
     try:
         video_file_path = get_vod_filepath(parse_streamer_from_m3u8_link(m3u8_link), parse_video_id_from_m3u8_link(m3u8_link))
     except Exception:
@@ -3671,6 +3688,8 @@ def get_all_playlist_segments(m3u8_link):
             segment_list.append(absolute_segment)
 
         video_file.truncate()
+    if return_path:
+        return segment_list, video_file_path
     return segment_list
 
 
