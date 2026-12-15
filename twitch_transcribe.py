@@ -1,10 +1,21 @@
 """Twitch 配信の文字起こしツール。
 
-VodRecovery と同じフォルダに置いて使う独立スクリプト。
-音声の取得・VAD・Kanaria ONNX による日本語文字起こしを行う。
+VodRecovery (vod_recovery.py / vod_recovery-fork2.py) と同じフォルダに置いて使う独立スクリプト。
+Twitch ユーザー名から Recent 配信を選び、音声のみを取得して
+ffmpeg で 16 kHz モノラルにデコードし、エネルギー VAD で区切った区間を
+Kanaria (日本語 ASR, ONNX) で文字起こしする。
+出力は transcript.txt ([HH:MM:SS] テキスト) と transcript.srt。
+区間ごとにチェックポイントするので、Ctrl+C 後も同じコマンドで再開できる。
+
+使い方:
+    python twitch_transcribe.py                 # 対話で配信を選ぶ
+    python twitch_transcribe.py <streamer>      # ユーザー名を指定
+    python twitch_transcribe.py <streamer> --vod-id 123456789
+    python twitch_transcribe.py --m3u8 <URL>    # m3u8 を直接指定
 
 依存: numpy, onnxruntime, kaldi-native-fbank, huggingface_hub
-モデル: Parakeet-Inc/kanaria (Apache-2.0)
+      (VodRecovery 側の依存と ffmpeg も必要)
+モデル: Parakeet-Inc/kanaria (v1.0, Apache-2.0)
 """
 
 import argparse
@@ -29,6 +40,12 @@ try:
     from huggingface_hub import snapshot_download
 except ImportError:  # モデル取得時まで遅延させたい場合のフォールバック
     snapshot_download = None
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
 
 SAMPLE_RATE = 16000
 FRAME_MS = 20
