@@ -109,3 +109,33 @@ def test_assemble_pcm_preserves_timeline():
     assert len(pcm) == 200 + tt.SAMPLE_RATE + 100
     assert np.allclose(pcm[200:200 + tt.SAMPLE_RATE], 0.0)
     assert np.allclose(pcm[200 + tt.SAMPLE_RATE:], 0.25)
+
+
+def test_checkpoint_resume_and_outputs(tmp_path):
+    identity = {"vod_id": "123", "model": "kanaria-v1.0", "encoder": "q8"}
+    cp = tt.Checkpoint(tmp_path, identity)
+    cp.append({"index": 0, "start": 0.0, "end": 10.0, "text": "一つ目"})
+    cp.append({"index": 1, "start": 10.0, "end": 20.0, "text": "二つ目"})
+
+    cp2 = tt.Checkpoint(tmp_path, identity)
+    assert cp2.same_source(identity) is True
+    done = cp2.load()
+    assert sorted(done) == [0, 1]
+    txt, srt = cp2.write_outputs()
+    assert "[00:00:00] 一つ目" in txt.read_text(encoding="utf-8")
+    assert "二つ目" in srt.read_text(encoding="utf-8")
+
+    cp2.append({"index": 2, "start": 20.0, "end": 30.0, "text": "三つ目"})
+    cp2.write_outputs()
+    assert txt.read_text(encoding="utf-8").count("\n") == 3
+
+
+def test_checkpoint_ignores_malformed_last_line_and_other_source(tmp_path):
+    identity = {"vod_id": "123"}
+    cp = tt.Checkpoint(tmp_path, identity)
+    cp.append({"index": 0, "start": 0.0, "end": 1.0, "text": "ok"})
+    with open(tmp_path / "segments.jsonl", "a", encoding="utf-8") as f:
+        f.write('{"index": 1, "start": 1.0')
+
+    assert sorted(tt.Checkpoint(tmp_path, identity).load()) == [0]
+    assert tt.Checkpoint(tmp_path, identity).same_source({"vod_id": "999"}) is False

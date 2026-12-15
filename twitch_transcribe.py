@@ -7,7 +7,11 @@ VodRecovery と同じフォルダに置いて使う独立スクリプト。
 モデル: Parakeet-Inc/kanaria (Apache-2.0)
 """
 
+import json
+import os
 import wave
+from datetime import datetime
+from pathlib import Path
 
 import numpy as np
 
@@ -228,3 +232,72 @@ def assemble_pcm(plan: list[dict], decode_run, make_silence) -> np.ndarray:
     if not chunks:
         return np.zeros(0, dtype=np.float32)
     return np.concatenate(chunks)
+
+
+class Checkpoint:
+    """区間ごとの文字起こし結果を JSONL に追記し、途中再開できるようにする。"""
+
+    def __init__(self, directory, identity: dict):
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.identity = dict(identity)
+        self.meta_path = self.directory / "meta.json"
+        self.segments_path = self.directory / "segments.jsonl"
+        self._write_meta()
+
+    def _count_segments(self) -> int:
+        return len(self.load()) if self.segments_path.exists() else 0
+
+    def _write_meta(self) -> None:
+        meta = {
+            "identity": self.identity,
+            "created": datetime.now().isoformat(timespec="seconds"),
+            "segments": self._count_segments(),
+        }
+        temp_path = self.meta_path.with_suffix(".json.tmp")
+        temp_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temp_path, self.meta_path)
+
+    def same_source(self, identity: dict) -> bool:
+        """保存済みの identity と互換なら True(部分一致でよい)。"""
+        if not identity or not self.meta_path.exists():
+            return False
+        try:
+            stored = json.loads(self.meta_path.read_text(encoding="utf-8")).get("identity", {})
+        except Exception:
+            return False
+        return all(stored.get(key) == value for key, value in identity.items())
+
+    def load(self) -> dict[int, dict]:
+        """完了済み区間を index で返す。壊れた行は無視する。"""
+        done = {}
+        if not self.segments_path.exists():
+            return done
+        with open(self.segments_path, "r", encoding="utf-8") as segments_file:
+            for line in segments_file:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    segment = json.loads(line)
+                    done[int(segment["index"])] = segment
+                except Exception:
+                    continue
+        return done
+
+    def append(self, segment: dict) -> None:
+        line = json.dumps(segment, ensure_ascii=False) + "\n"
+        with open(self.segments_path, "a", encoding="utf-8") as segments_file:
+            segments_file.write(line)
+            segments_file.flush()
+            os.fsync(segments_file.fileno())
+        self._write_meta()
+
+    def write_outputs(self) -> tuple[Path, Path]:
+        done = self.load()
+        segments = [done[index] for index in sorted(done)]
+        txt_path = self.directory / "transcript.txt"
+        srt_path = self.directory / "transcript.srt"
+        txt_path.write_text(build_txt(segments), encoding="utf-8")
+        srt_path.write_text(build_srt(segments), encoding="utf-8")
+        return txt_path, srt_path
