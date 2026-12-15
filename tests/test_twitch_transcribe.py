@@ -436,3 +436,62 @@ def test_resolve_m3u8_url_falls_back_to_search():
         run_vod_recovery=lambda *a: "https://cdn/y/index-dvr.m3u8",
     )
     assert tt.resolve_m3u8_url(fake, "s", "1", "2026-01-01 00:00:00") == "https://cdn/y/index-dvr.m3u8"
+
+
+class FakeSileroSession:
+    def run(self, output_names, feeds):
+        chunk = feeds["input"][0]
+        rms = float(np.sqrt(np.mean(np.square(chunk))))
+        prob = 0.9 if rms > 0.1 else 0.01
+        return [np.array([[prob]], dtype=np.float32), feeds["state"]]
+
+
+def test_silero_probabilities_with_fake_session():
+    samples = np.concatenate([
+        np.zeros(16000, dtype=np.float32),
+        np.full(16000, 0.5, dtype=np.float32),
+    ])
+    probs = tt.silero_probabilities(samples, FakeSileroSession())
+    assert probs.ndim == 1
+    assert probs.size == len(samples) // tt.SILERO_WINDOW
+    assert probs[:10].max() < 0.5
+    assert probs[-10:].min() > 0.5
+
+
+def test_detect_speech_segments_silero_finds_tone():
+    samples = np.concatenate([
+        np.zeros(16000, dtype=np.float32),
+        np.full(16000, 0.5, dtype=np.float32),
+        np.zeros(16000, dtype=np.float32),
+    ])
+    segments = tt.detect_speech_segments_silero(samples, FakeSileroSession())
+    assert len(segments) == 1
+    start, end = segments[0]
+    assert start <= 1.0 and end >= 2.0
+
+
+def test_summarize_and_compare_vad_segments():
+    energy = [(0.0, 10.0), (20.0, 30.0)]
+    silero = [(5.0, 25.0)]
+    summary = tt.summarize_segments(energy)
+    assert summary["count"] == 2
+    assert summary["speech_seconds"] == 20.0
+    comparison = tt.compare_vad_segments(energy, silero)
+    assert comparison["overlap_seconds"] == 10.0
+    assert comparison["union_seconds"] == 30.0
+    assert abs(comparison["jaccard"] - 10.0 / 30.0) < 1e-9
+
+
+def test_compare_transcripts_bins():
+    energy = [{"start": 0.0, "end": 5.0, "text": "こんにちは"}, {"start": 31.0, "end": 33.0, "text": "世界"}]
+    silero = [{"start": 1.0, "end": 4.0, "text": "こんにちは"}, {"start": 32.0, "end": 35.0, "text": "世界"}]
+    result = tt.compare_transcripts(energy, silero, bin_seconds=30.0)
+    assert result["bins"] == 2
+    assert result["exact_match_rate"] == 1.0
+
+
+def test_build_arg_parser_vad_options():
+    parser = tt.build_arg_parser()
+    assert parser.parse_args([]).vad == "energy"
+    assert parser.parse_args(["--vad", "silero"]).vad == "silero"
+    assert parser.parse_args(["--compare-vad"]).compare_vad is True

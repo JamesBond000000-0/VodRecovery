@@ -12,6 +12,7 @@ Kanaria (日本語 ASR, ONNX) で文字起こしする。
     python twitch_transcribe.py <streamer>      # ユーザー名を指定
     python twitch_transcribe.py <streamer> --vod-id 123456789
     python twitch_transcribe.py --m3u8 <URL>    # m3u8 を直接指定
+    python twitch_transcribe.py <streamer> --compare-vad  # energy と Silero を比較
 
 依存: numpy, onnxruntime, kaldi-native-fbank, huggingface_hub
       (VodRecovery 側の依存と ffmpeg も必要)
@@ -21,6 +22,7 @@ Kanaria (日本語 ASR, ONNX) で文字起こしする。
 import argparse
 import asyncio
 import contextlib
+import difflib
 import hashlib
 import importlib.util
 import json
@@ -52,6 +54,8 @@ FRAME_MS = 20
 MIN_SEGMENT_SECONDS = 0.09
 MODEL_REPO_ID = "Parakeet-Inc/kanaria"
 MODEL_REVISION = "v1.0"
+SILERO_WINDOW = 512
+SILERO_MODEL_URL = "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx"
 
 
 def format_hms(seconds: float) -> str:
@@ -155,6 +159,39 @@ def _split_long_segment(start, end, db, frame_sec, max_segment, min_segment):
     return pieces
 
 
+def _segments_from_scores(scores: np.ndarray, frame_sec: float, threshold: float, total_seconds: float,
+                          max_segment: float, min_speech: float, min_silence: float, padding: float) -> list[tuple[float, float]]:
+    min_silence_frames = max(1, int(round(min_silence / frame_sec)))
+    min_speech_frames = max(1, int(round(min_speech / frame_sec)))
+
+    runs = _mask_runs(scores > threshold)
+    merged = []
+    for run_start, run_end in runs:
+        if merged and run_start - merged[-1][1] < min_silence_frames:
+            merged[-1] = (merged[-1][0], run_end)
+        else:
+            merged.append((run_start, run_end))
+    merged = [(s, e) for s, e in merged if e - s >= min_speech_frames]
+
+    segments = []
+    for run_start, run_end in merged:
+        start = max(0.0, run_start * frame_sec - padding)
+        end = min(total_seconds, run_end * frame_sec + padding)
+        if segments and start <= segments[-1][1]:
+            segments[-1] = (segments[-1][0], end)
+        else:
+            segments.append((start, end))
+
+    result = []
+    for start, end in segments:
+        if end - start <= max_segment:
+            if end - start >= MIN_SEGMENT_SECONDS:
+                result.append((start, end))
+            continue
+        result.extend(_split_long_segment(start, end, scores, frame_sec, max_segment, MIN_SEGMENT_SECONDS))
+    return result
+
+
 def detect_speech_segments(
     samples: np.ndarray,
     sr: int = SAMPLE_RATE,
@@ -179,36 +216,10 @@ def detect_speech_segments(
     else:
         threshold = float(threshold_db)
 
-    min_silence_frames = max(1, int(round(min_silence / frame_sec)))
-    min_speech_frames = max(1, int(round(min_speech / frame_sec)))
-
-    runs = _mask_runs(db > threshold)
-    merged = []
-    for run_start, run_end in runs:
-        if merged and run_start - merged[-1][1] < min_silence_frames:
-            merged[-1] = (merged[-1][0], run_end)
-        else:
-            merged.append((run_start, run_end))
-    merged = [(s, e) for s, e in merged if e - s >= min_speech_frames]
-
-    total_seconds = len(samples) / sr
-    segments = []
-    for run_start, run_end in merged:
-        start = max(0.0, run_start * frame_sec - padding)
-        end = min(total_seconds, run_end * frame_sec + padding)
-        if segments and start <= segments[-1][1]:
-            segments[-1] = (segments[-1][0], end)
-        else:
-            segments.append((start, end))
-
-    result = []
-    for start, end in segments:
-        if end - start <= max_segment:
-            if end - start >= MIN_SEGMENT_SECONDS:
-                result.append((start, end))
-            continue
-        result.extend(_split_long_segment(start, end, db, frame_sec, max_segment, MIN_SEGMENT_SECONDS))
-    return result
+    return _segments_from_scores(
+        db, frame_sec, threshold, len(samples) / sr,
+        max_segment, min_speech, min_silence, padding,
+    )
 
 
 def parse_hls_playlist(text: str) -> tuple[list[str], list[tuple[float, str]]]:
@@ -819,6 +830,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--max-segment", type=max_segment_seconds, default=50.0)
     parser.add_argument("--vad-threshold", type=float, default=None, help="VAD しきい値 dBFS")
+    parser.add_argument("--vad", choices=("energy", "silero"), default="energy", help="VAD の種類")
+    parser.add_argument("--compare-vad", action="store_true", help="energy と silero の両方で文字起こしして比較")
     parser.add_argument("--keep-audio", action="store_true", help="文字起こし後も音声を残す")
     parser.add_argument("--no-srt", action="store_true")
     parser.add_argument("--fresh", action="store_true", help="チェックポイントを無視して最初から")
@@ -924,6 +937,7 @@ def main(argv=None) -> int:
         "revision": MODEL_REVISION,
         "encoder": args.encoder,
         "sample_rate": SAMPLE_RATE,
+        "vad_kind": "compare" if args.compare_vad else args.vad,
         "vad": {"max_segment": args.max_segment, "threshold": args.vad_threshold},
     }
     if args.fresh:
@@ -953,7 +967,37 @@ def main(argv=None) -> int:
         samples = read_wav_samples(audio_path)
         print(f"音声長: {format_hms(len(samples) / SAMPLE_RATE)}")
         checkpoint.note_audio_length(len(samples) / SAMPLE_RATE)
-        segments = detect_speech_segments(samples, max_segment=args.max_segment, threshold_db=args.vad_threshold)
+
+        if args.compare_vad:
+            print("Silero VAD モデルを準備します...")
+            silero_session = load_silero_session(ensure_silero_model(script_dir / "models" / "silero-vad"))
+            energy_segments = detect_speech_segments(samples, max_segment=args.max_segment, threshold_db=args.vad_threshold)
+            silero_segments = detect_speech_segments_silero(samples, silero_session, max_segment=args.max_segment)
+            print(f"energy: {len(energy_segments)} 区間 / silero: {len(silero_segments)} 区間")
+            if not energy_segments and not silero_segments:
+                print("✖ 発話区間が見つかりませんでした。")
+                return 1
+            print("モデルを読み込みます...")
+            asr = KanariaASR(ensure_model_files(model_dir, args.encoder), encoder=args.encoder, threads=args.threads)
+            compare_root = workdir / "compare"
+            results = {}
+            for name, segment_list in (("energy", energy_segments), ("silero", silero_segments)):
+                compare_checkpoint = Checkpoint(compare_root / name, {**identity, "vad_kind": name})
+                transcribe_segments(samples, segment_list, asr, compare_checkpoint)
+                compare_checkpoint.write_outputs()
+                results[name] = list(compare_checkpoint.load().values())
+            vad_stats = compare_vad_segments(energy_segments, silero_segments)
+            transcript_stats = compare_transcripts(results["energy"], results["silero"])
+            report_path = write_vad_comparison(workdir / "vad_comparison.txt", vad_stats, transcript_stats)
+            finalize_audio(workdir, success=True, keep_audio=args.keep_audio)
+            print(f"\n✓ 比較完了: {report_path}")
+            return 0
+
+        if args.vad == "silero":
+            silero_session = load_silero_session(ensure_silero_model(script_dir / "models" / "silero-vad"))
+            segments = detect_speech_segments_silero(samples, silero_session, max_segment=args.max_segment)
+        else:
+            segments = detect_speech_segments(samples, max_segment=args.max_segment, threshold_db=args.vad_threshold)
         print(f"発話区間: {len(segments)}")
         if not segments:
             print("✖ 発話区間が見つかりませんでした。")
@@ -985,6 +1029,176 @@ def main(argv=None) -> int:
         print(f"✖ 失敗しました: {error}")
         print(f"  音声は削除せず残しています: {audio_path}")
         return 1
+
+
+def ensure_silero_model(model_dir) -> Path:
+    """Silero VAD の ONNX モデル(約2MB)を取得する。"""
+    path = Path(model_dir) / "silero_vad.onnx"
+    if path.exists():
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    print("Silero VAD モデルをダウンロードします...")
+    with urllib.request.urlopen(SILERO_MODEL_URL, timeout=60) as response:
+        payload = response.read()
+    temp_path = path.with_suffix(".onnx.tmp")
+    temp_path.write_bytes(payload)
+    os.replace(temp_path, path)
+    return path
+
+
+def load_silero_session(model_path):
+    import onnxruntime as ort
+
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1
+    return ort.InferenceSession(str(model_path), options, providers=["CPUExecutionProvider"])
+
+
+def silero_probabilities(samples: np.ndarray, session, window: int = SILERO_WINDOW) -> np.ndarray:
+    """512サンプル窓ごとの発話確率を返す。"""
+    samples = np.asarray(samples, dtype=np.float32)
+    usable = samples.size - (samples.size % window)
+    if usable == 0:
+        return np.zeros(0, dtype=np.float32)
+    frames = samples[:usable].reshape(-1, window)
+    state = np.zeros((2, 1, 128), dtype=np.float32)
+    sr = np.array(SAMPLE_RATE, dtype=np.int64)
+    probabilities = []
+    for frame in frames:
+        output, state = session.run(None, {"input": frame[None, :], "state": state, "sr": sr})
+        probabilities.append(float(np.asarray(output).reshape(-1)[0]))
+    return np.asarray(probabilities, dtype=np.float32)
+
+
+def detect_speech_segments_silero(
+    samples: np.ndarray,
+    session,
+    sr: int = SAMPLE_RATE,
+    max_segment: float = 50.0,
+    threshold: float = 0.5,
+    min_speech: float = 0.25,
+    min_silence: float = 0.4,
+    padding: float = 0.15,
+) -> list[tuple[float, float]]:
+    """Silero VAD(ONNX)。発話区間を秒で返し、最大 ``max_segment`` 秒で分割する。"""
+    samples = np.asarray(samples, dtype=np.float32)
+    probabilities = silero_probabilities(samples, session)
+    if probabilities.size == 0:
+        return []
+    frame_sec = SILERO_WINDOW / sr
+    return _segments_from_scores(
+        probabilities, frame_sec, threshold, len(samples) / sr,
+        max_segment, min_speech, min_silence, padding,
+    )
+
+
+def summarize_segments(segments: list[tuple[float, float]]) -> dict:
+    total = sum(max(0.0, end - start) for start, end in segments)
+    return {
+        "count": len(segments),
+        "speech_seconds": total,
+        "mean_seconds": total / len(segments) if segments else 0.0,
+        "max_seconds": max((end - start for start, end in segments), default=0.0),
+    }
+
+
+def _merged_intervals(segments: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    intervals = sorted((max(0.0, start), max(0.0, end)) for start, end in segments if end > start)
+    merged = []
+    for start, end in intervals:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _intersection_seconds(a: list[tuple[float, float]], b: list[tuple[float, float]]) -> float:
+    total = 0.0
+    i = j = 0
+    while i < len(a) and j < len(b):
+        start = max(a[i][0], b[j][0])
+        end = min(a[i][1], b[j][1])
+        if end > start:
+            total += end - start
+        if a[i][1] < b[j][1]:
+            i += 1
+        else:
+            j += 1
+    return total
+
+
+def compare_vad_segments(energy: list[tuple[float, float]], silero: list[tuple[float, float]]) -> dict:
+    merged_energy = _merged_intervals(energy)
+    merged_silero = _merged_intervals(silero)
+    overlap = _intersection_seconds(merged_energy, merged_silero)
+    energy_seconds = sum(end - start for start, end in merged_energy)
+    silero_seconds = sum(end - start for start, end in merged_silero)
+    union = energy_seconds + silero_seconds - overlap
+    return {
+        "energy": summarize_segments(energy),
+        "silero": summarize_segments(silero),
+        "overlap_seconds": overlap,
+        "union_seconds": union,
+        "jaccard": overlap / union if union else 0.0,
+    }
+
+
+def bin_transcript_segments(segments: list[dict], bin_seconds: float = 30.0) -> dict[int, str]:
+    bins: dict[int, list[str]] = {}
+    for segment in segments:
+        index = int(segment.get("start", 0.0) // bin_seconds)
+        bins.setdefault(index, []).append(segment.get("text", ""))
+    return {index: " ".join(parts).strip() for index, parts in bins.items()}
+
+
+def compare_transcripts(energy_segments: list[dict], silero_segments: list[dict], bin_seconds: float = 30.0) -> dict:
+    energy_bins = bin_transcript_segments(energy_segments, bin_seconds)
+    silero_bins = bin_transcript_segments(silero_segments, bin_seconds)
+    indexes = sorted(set(energy_bins) | set(silero_bins))
+    exact = 0
+    ratios = []
+    worst = []
+    for index in indexes:
+        energy_text = energy_bins.get(index, "")
+        silero_text = silero_bins.get(index, "")
+        if energy_text == silero_text:
+            exact += 1
+        ratio = difflib.SequenceMatcher(None, energy_text, silero_text).ratio() if (energy_text or silero_text) else 1.0
+        ratios.append(ratio)
+        if ratio < 1.0:
+            worst.append((ratio, index * bin_seconds, energy_text, silero_text))
+    worst.sort(key=lambda item: item[0])
+    return {
+        "bins": len(indexes),
+        "exact_match_rate": exact / len(indexes) if indexes else 1.0,
+        "mean_ratio": sum(ratios) / len(ratios) if ratios else 1.0,
+        "worst": worst[:10],
+    }
+
+
+def write_vad_comparison(path, vad_stats: dict, transcript_stats: dict) -> Path:
+    path = Path(path)
+    lines = ["# VAD comparison: energy vs silero", "", "## 区間統計"]
+    lines.append(f"{'metric':14}{'energy':>12}{'silero':>12}")
+    for key in ("count", "speech_seconds", "mean_seconds", "max_seconds"):
+        lines.append(f"{key:14}{vad_stats['energy'][key]:>12.2f}{vad_stats['silero'][key]:>12.2f}")
+    lines.append("")
+    lines.append(
+        f"overlap {vad_stats['overlap_seconds']:.1f}s / union {vad_stats['union_seconds']:.1f}s "
+        f"(Jaccard {vad_stats['jaccard']:.3f})"
+    )
+    lines.extend(["", "## 文字起こし比較(30秒ビン)"])
+    lines.append(f"bins: {transcript_stats['bins']}")
+    lines.append(f"exact match: {transcript_stats['exact_match_rate']:.1%}")
+    lines.append(f"mean similarity: {transcript_stats['mean_ratio']:.3f}")
+    lines.extend(["", "## 差分の大きいビン"])
+    for ratio, start, energy_text, silero_text in transcript_stats["worst"]:
+        lines.append(f"--- {format_hms(start)} (similarity {ratio:.3f})")
+        lines.append(f"energy: {energy_text}")
+        lines.append(f"silero: {silero_text}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
 
 
 if __name__ == "__main__":
