@@ -66,3 +66,46 @@ def test_vad_splits_long_audio_at_max_50s():
     assert len(segments) >= 2
     assert all(end - start <= 50.0 + 1e-6 for start, end in segments)
     assert sum(end - start for start, end in segments) >= 58.0
+
+
+def test_parse_hls_playlist():
+    text = "\n".join([
+        "#EXTM3U",
+        "#EXT-X-VERSION:3",
+        "#EXT-X-TARGETDURATION:6",
+        "#EXT-X-MAP:URI=\"init.mp4\"",
+        "#EXTINF:4.0,",
+        "seg0.ts",
+        "#EXTINF:6.0,",
+        "https://example.com/seg1.ts",
+    ])
+    header, segments = tt.parse_hls_playlist(text)
+    assert "#EXTM3U" in header
+    assert "#EXT-X-MAP:URI=\"init.mp4\"" in header
+    assert segments == [(4.0, "seg0.ts"), (6.0, "https://example.com/seg1.ts")]
+
+
+def test_plan_timeline_groups_runs_and_fills_gaps():
+    segments = [(2.0, "a"), (3.0, "b"), (4.0, "c"), (5.0, "d"), (6.0, "e")]
+    valid = [True, False, True, True, False]
+    plan = tt.plan_timeline(segments, valid)
+    assert plan == [
+        {"kind": "audio", "uris": ["a"]},
+        {"kind": "silence", "duration": 3.0},
+        {"kind": "audio", "uris": ["c", "d"]},
+        {"kind": "silence", "duration": 6.0},
+    ]
+
+
+def test_assemble_pcm_preserves_timeline():
+    plan = [
+        {"kind": "audio", "uris": ["a", "b"]},
+        {"kind": "silence", "duration": 1.0},
+        {"kind": "audio", "uris": ["c"]},
+    ]
+    decode_run = lambda uris: np.full(len(uris) * 100, 0.25, dtype=np.float32)
+    make_silence = lambda seconds: np.zeros(int(seconds * tt.SAMPLE_RATE), dtype=np.float32)
+    pcm = tt.assemble_pcm(plan, decode_run, make_silence)
+    assert len(pcm) == 200 + tt.SAMPLE_RATE + 100
+    assert np.allclose(pcm[200:200 + tt.SAMPLE_RATE], 0.0)
+    assert np.allclose(pcm[200 + tt.SAMPLE_RATE:], 0.25)

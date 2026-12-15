@@ -171,3 +171,60 @@ def detect_speech_segments(
             continue
         result.extend(_split_long_segment(start, end, db, frame_sec, max_segment, MIN_SEGMENT_SECONDS))
     return result
+
+
+def parse_hls_playlist(text: str) -> tuple[list[str], list[tuple[float, str]]]:
+    """HLS プレイリストを (ヘッダ行, [(duration, uri)]) に分解する。"""
+    header = []
+    segments = []
+    pending_duration = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#EXTINF:"):
+            try:
+                pending_duration = float(line.split(":", 1)[1].split(",")[0])
+            except ValueError:
+                pending_duration = None
+            continue
+        if line.startswith("#"):
+            header.append(line)
+            continue
+        if pending_duration is not None:
+            segments.append((pending_duration, line))
+            pending_duration = None
+    return header, segments
+
+
+def plan_timeline(segments: list[tuple[float, str]], valid: list[bool]) -> list[dict]:
+    """セグメントの可用性から、連続音声と無音埋めの並びを作る。"""
+    plan = []
+    current = []
+    for (duration, uri), is_valid in zip(segments, valid):
+        if is_valid:
+            current.append(uri)
+        else:
+            if current:
+                plan.append({"kind": "audio", "uris": current})
+                current = []
+            if plan and plan[-1]["kind"] == "silence":
+                plan[-1]["duration"] += duration
+            else:
+                plan.append({"kind": "silence", "duration": duration})
+    if current:
+        plan.append({"kind": "audio", "uris": current})
+    return plan
+
+
+def assemble_pcm(plan: list[dict], decode_run, make_silence) -> np.ndarray:
+    """plan に従って PCM を連結する。無音区間はタイムラインを保つために埋める。"""
+    chunks = []
+    for item in plan:
+        if item["kind"] == "audio":
+            chunks.append(np.asarray(decode_run(item["uris"]), dtype=np.float32))
+        else:
+            chunks.append(np.asarray(make_silence(item["duration"]), dtype=np.float32))
+    if not chunks:
+        return np.zeros(0, dtype=np.float32)
+    return np.concatenate(chunks)
