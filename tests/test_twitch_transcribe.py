@@ -495,3 +495,18 @@ def test_build_arg_parser_vad_options():
     assert parser.parse_args([]).vad == "energy"
     assert parser.parse_args(["--vad", "silero"]).vad == "silero"
     assert parser.parse_args(["--compare-vad"]).compare_vad is True
+
+
+def test_silero_probabilities_uses_context():
+    class RecordingSession:
+        def __init__(self):
+            self.lengths = []
+
+        def run(self, output_names, feeds):
+            self.lengths.append(feeds["input"].shape[1])
+            return [np.array([[0.1]], dtype=np.float32), feeds["state"]]
+
+    session = RecordingSession()
+    tt.silero_probabilities(np.zeros(16000 * 2, dtype=np.float32), session)
+    assert session.lengths[0] == tt.SILERO_WINDOW
+    assert session.lengths[1] == tt.SILERO_WINDOW + 64

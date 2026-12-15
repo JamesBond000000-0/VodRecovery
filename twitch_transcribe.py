@@ -1055,18 +1055,24 @@ def load_silero_session(model_path):
 
 
 def silero_probabilities(samples: np.ndarray, session, window: int = SILERO_WINDOW) -> np.ndarray:
-    """512サンプル窓ごとの発話確率を返す。"""
+    """512サンプル窓ごとの発話確率を返す。公式実装同様に64サンプルの文脈を連結する。"""
     samples = np.asarray(samples, dtype=np.float32)
     usable = samples.size - (samples.size % window)
     if usable == 0:
         return np.zeros(0, dtype=np.float32)
     frames = samples[:usable].reshape(-1, window)
     state = np.zeros((2, 1, 128), dtype=np.float32)
+    context = np.zeros(0, dtype=np.float32)
+    context_size = 64
     sr = np.array(SAMPLE_RATE, dtype=np.int64)
     probabilities = []
     for frame in frames:
-        output, state = session.run(None, {"input": frame[None, :], "state": state, "sr": sr})
+        window_with_context = np.concatenate([context, frame])[None, :]
+        output, state = session.run(
+            None, {"input": window_with_context, "state": state, "sr": sr}
+        )
         probabilities.append(float(np.asarray(output).reshape(-1)[0]))
+        context = window_with_context[0, -context_size:]
     return np.asarray(probabilities, dtype=np.float32)
 
 
