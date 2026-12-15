@@ -186,3 +186,41 @@ def test_load_vod_recovery_module_sets_noninteractive_flags(tmp_path):
 def test_list_recent_streams_handles_none():
     fake = SimpleNamespace(fetch_recent_streams_api=lambda name: None)
     assert tt.list_recent_streams(fake, "someone") == []
+
+
+def test_write_local_playlist_and_unmute(tmp_path):
+    written = tmp_path / "streamer_123.m3u8"
+    calls = {"unmute": 0}
+    def get_all_playlist_segments(url):
+        written.write_text("#EXTM3U\n#EXTINF:1,\nu1\n", encoding="utf-8")
+        return ["u1"]
+    fake = SimpleNamespace(
+        get_all_playlist_segments=get_all_playlist_segments,
+        get_vod_filepath=lambda s, v: str(written),
+        parse_streamer_from_m3u8_link=lambda u: "streamer",
+        parse_video_id_from_m3u8_link=lambda u: "123",
+        is_video_muted=lambda u: True,
+        unmute_vod=lambda u: calls.__setitem__("unmute", calls["unmute"] + 1),
+        get_default_directory=lambda: str(tmp_path),
+    )
+    path = tt.unmute_if_needed(fake, "https://cdn/x/index-dvr.m3u8", tmp_path)
+    assert path == written
+    assert calls["unmute"] == 1
+
+
+def test_decode_playlist_text_fills_missing_segments():
+    text = "#EXTM3U\n#EXTINF:2.0,\na\n#EXTINF:3.0,\nb\n#EXTINF:4.0,\nc\n"
+    decode_run = lambda header, uris: np.full(len(uris) * 160, 0.5, dtype=np.float32)
+    samples, stats = tt.decode_playlist_text(
+        text,
+        validate=lambda uris: ["a", "c"],
+        decode_run=decode_run,
+    )
+    assert stats["missing"] == 1
+    assert len(samples) == 160 * 2 + int(3.0 * tt.SAMPLE_RATE)
+
+
+def test_build_ffmpeg_command(tmp_path):
+    cmd = tt.build_ffmpeg_command("ffmpeg", tmp_path / "p.m3u8", tmp_path / "o.wav")
+    assert cmd[0] == "ffmpeg"
+    assert "-vn" in cmd and "16000" in cmd

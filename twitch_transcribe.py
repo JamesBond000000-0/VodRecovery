@@ -7,11 +7,15 @@ VodRecovery と同じフォルダに置いて使う独立スクリプト。
 モデル: Parakeet-Inc/kanaria (Apache-2.0)
 """
 
+import asyncio
+import contextlib
 import importlib.util
 import json
 import math
 import os
+import subprocess
 import sys
+import time
 import wave
 from datetime import datetime, timezone
 from pathlib import Path
@@ -413,3 +417,146 @@ def pick_audio_quality(module, m3u8_url: str, url_available) -> str:
         except Exception:
             continue
     return m3u8_url
+
+
+@contextlib.contextmanager
+def redirect_default_directory(module, workdir):
+    """VodRecovery の出力先をワークディレクトリへ一時的に向ける。"""
+    original = getattr(module, "get_default_directory", None)
+    module.get_default_directory = lambda: str(workdir)
+    try:
+        yield module
+    finally:
+        if original is not None:
+            module.get_default_directory = original
+        elif hasattr(module, "get_default_directory"):
+            del module.get_default_directory
+
+
+def write_local_playlist(module, m3u8_url: str, workdir):
+    """絶対 URL 化したローカル m3u8 を書き出し、(path, segments) を返す。"""
+    try:
+        segments = module.get_all_playlist_segments(m3u8_url) or []
+    except Exception as error:
+        print(f"プレイリストの取得に失敗しました: {error}")
+        segments = []
+    try:
+        path = Path(module.get_vod_filepath(
+            module.parse_streamer_from_m3u8_link(m3u8_url),
+            module.parse_video_id_from_m3u8_link(m3u8_url),
+        ))
+    except Exception:
+        path = Path(workdir) / "video.m3u8"
+    return path, segments
+
+
+def unmute_if_needed(module, m3u8_url: str, workdir) -> Path:
+    """ミュート区間があれば unmute し、最終的なローカル m3u8 パスを返す。"""
+    playlist_path, _segments = write_local_playlist(module, m3u8_url, workdir)
+    try:
+        muted = module.is_video_muted(m3u8_url)
+    except Exception:
+        muted = False
+    if muted:
+        print("ミュート区間を検出しました。unmute します...")
+        module.unmute_vod(m3u8_url)
+        try:
+            return Path(module.get_vod_filepath(
+                module.parse_streamer_from_m3u8_link(m3u8_url),
+                module.parse_video_id_from_m3u8_link(m3u8_url),
+            ))
+        except Exception:
+            return playlist_path
+    return playlist_path
+
+
+def build_ffmpeg_command(ffmpeg_path, playlist_path, wav_path) -> list[str]:
+    return [
+        str(ffmpeg_path), "-y",
+        "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
+        "-i", str(playlist_path),
+        "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
+        "-f", "wav", str(wav_path),
+    ]
+
+
+def decode_playlist_text(text: str, validate, decode_run) -> tuple[np.ndarray, dict]:
+    """プレイリストを PCM にデコードする。欠損セグメントは無音で埋める。"""
+    header, segments = parse_hls_playlist(text)
+    uris = [uri for _duration, uri in segments]
+    valid_uris = validate(uris) if validate is not None else None
+    if valid_uris is None:
+        valid_flags = [True] * len(segments)
+    else:
+        valid_set = set(valid_uris)
+        valid_flags = [uri in valid_set for uri in uris]
+    missing = sum(1 for flag in valid_flags if not flag)
+    stats = {"missing": missing, "segments": len(segments)}
+    if missing == 0:
+        return np.asarray(decode_run(header, uris), dtype=np.float32), stats
+
+    plan = plan_timeline(segments, valid_flags)
+
+    def run(uris_subset):
+        return decode_run(header, uris_subset)
+
+    def make_silence(seconds):
+        return np.zeros(int(round(seconds * SAMPLE_RATE)), dtype=np.float32)
+
+    return assemble_pcm(plan, run, make_silence), stats
+
+
+def run_ffmpeg_decode(module, header: list[str], uris: list[str], workdir) -> np.ndarray:
+    """セグメント列を ffmpeg で 16 kHz mono PCM にデコードする。"""
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    token = f"{os.getpid()}_{time.monotonic_ns()}"
+    playlist_path = workdir / f"_decode_{token}.m3u8"
+    wav_path = workdir / f"_decode_{token}.wav"
+
+    lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:10", "#EXT-X-MEDIA-SEQUENCE:0"]
+    lines.extend(line for line in header if line.startswith("#EXT-X-MAP"))
+    lines.extend(uris)
+    playlist_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    try:
+        ffmpeg_path = module.get_ffmpeg_path() if hasattr(module, "get_ffmpeg_path") else "ffmpeg"
+        command = build_ffmpeg_command(ffmpeg_path, playlist_path, wav_path)
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode != 0:
+            tail = (result.stderr or "").strip()[-500:]
+            raise RuntimeError(f"ffmpeg failed ({result.returncode}): {tail}")
+        return read_wav_samples(wav_path)
+    finally:
+        for path in (playlist_path, wav_path):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def decode_hls_to_wav(module, playlist_path, wav_path, validate: bool = True, workdir=None) -> dict:
+    """ローカル m3u8 を WAV にデコードする。検証して欠損は無音埋めする。"""
+    playlist_path = Path(playlist_path)
+    wav_path = Path(wav_path)
+    workdir = Path(workdir) if workdir is not None else playlist_path.parent
+    text = playlist_path.read_text(encoding="utf-8")
+
+    if validate:
+        def validate_fn(uris):
+            try:
+                return asyncio.run(module.validate_playlist_segments(uris))
+            except Exception as error:
+                print(f"セグメント検証をスキップします: {error}")
+                return None
+    else:
+        validate_fn = None
+
+    def decode_run(header, uris):
+        return run_ffmpeg_decode(module, header, uris, workdir)
+
+    samples, stats = decode_playlist_text(text, validate_fn, decode_run)
+    write_wav(wav_path, samples)
+    if stats["missing"]:
+        print(f"{stats['missing']} 個のセグメントが欠損していたため無音で埋めました。")
+    return stats
