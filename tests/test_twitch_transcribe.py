@@ -223,7 +223,7 @@ def test_decode_playlist_text_fills_missing_segments():
 def test_build_ffmpeg_command(tmp_path):
     cmd = tt.build_ffmpeg_command("ffmpeg", tmp_path / "p.m3u8", tmp_path / "o.wav")
     assert cmd[0] == "ffmpeg"
-    assert "-vn" in cmd and "16000" in cmd
+    assert "-vn" in cmd and "16000" in cmd and "-nostdin" in cmd
 
 
 def test_clean_token_text():
@@ -319,3 +319,104 @@ def test_resolve_inputs_vod_id_metadata():
     result = tt.resolve_inputs(args, fake, input_fn=lambda p="": "")
     assert result["streamer"] == "somestreamer"
     assert result["timestamp"] == "2026-12-01 10:00:00"
+
+
+def _make_hls_fixture(directory):
+    import subprocess
+    segment = directory / "seg0.ts"
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+         "-c:a", "aac", "-f", "mpegts", str(segment)],
+        capture_output=True, check=True,
+    )
+    playlist = directory / "index.m3u8"
+    playlist.write_text(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.0,\nseg0.ts\n#EXT-X-ENDLIST\n",
+        encoding="utf-8",
+    )
+    return playlist
+
+
+@pytest.mark.skipif(__import__("shutil").which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_run_ffmpeg_decode_decodes_real_hls(tmp_path):
+    playlist = _make_hls_fixture(tmp_path)
+    header, segments = tt.parse_hls_playlist(playlist.read_text(encoding="utf-8"))
+    fake = SimpleNamespace(get_ffmpeg_path=lambda: "ffmpeg")
+    samples = tt.run_ffmpeg_decode(fake, header, segments, tmp_path)
+    assert len(samples) > 0
+
+
+@pytest.mark.skipif(__import__("shutil").which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_decode_remote_m3u8_to_wav(tmp_path):
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+    import functools
+    import threading
+
+    _make_hls_fixture(tmp_path)
+
+    class QuietHandler(SimpleHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+    handler = functools.partial(QuietHandler, directory=str(tmp_path))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/index.m3u8"
+        out = tmp_path / "out.wav"
+        tt.decode_remote_m3u8_to_wav(url, out)
+        assert len(tt.read_wav_samples(out)) > 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_checkpoint_identity_mismatch_detected(tmp_path):
+    first = {"vod_id": "123", "vad": {"max_segment": 50.0}}
+    cp = tt.Checkpoint(tmp_path, first)
+    cp.append({"index": 0, "start": 0.0, "end": 1.0, "text": "x"})
+    other = {"vod_id": "123", "vad": {"max_segment": 25.0}}
+    cp2 = tt.Checkpoint(tmp_path, other)
+    assert cp2.same_source(other) is False
+    cp2.note_audio_length(12.5)
+    import json
+    meta = json.loads((tmp_path / "meta.json").read_text(encoding="utf-8"))
+    assert meta["audio_length"] == 12.5
+    assert meta["identity"] == first
+
+
+def test_decode_playlist_text_raises_when_all_missing():
+    text = "#EXTM3U\n#EXTINF:2.0,\na\n"
+    with pytest.raises(RuntimeError):
+        tt.decode_playlist_text(text, validate=lambda uris: [], decode_run=lambda h, s: np.zeros(1, dtype=np.float32))
+
+
+def test_decode_hls_to_wav_rejects_all_silence(tmp_path, monkeypatch):
+    playlist = tmp_path / "index.m3u8"
+    playlist.write_text("#EXTM3U\n#EXTINF:1.0,\nseg0.ts\n", encoding="utf-8")
+
+    async def validate(uris):
+        return uris
+
+    fake = SimpleNamespace(validate_playlist_segments=validate)
+    monkeypatch.setattr(tt, "run_ffmpeg_decode", lambda *a, **k: np.zeros(16000, dtype=np.float32))
+    out = tmp_path / "audio.wav"
+    with pytest.raises(RuntimeError):
+        tt.decode_hls_to_wav(fake, playlist, out, validate=True, workdir=tmp_path)
+    assert not out.exists()
+
+
+def test_redirect_default_directory_restores(tmp_path):
+    fake = SimpleNamespace(get_default_directory=lambda: "orig")
+    with tt.redirect_default_directory(fake, tmp_path):
+        assert fake.get_default_directory() == str(tmp_path)
+    assert fake.get_default_directory() == "orig"
+
+
+def test_max_segment_must_be_positive_and_at_most_60():
+    with pytest.raises(SystemExit):
+        tt.build_arg_parser().parse_args(["--max-segment", "0"])
+    with pytest.raises(SystemExit):
+        tt.build_arg_parser().parse_args(["--max-segment", "61"])
+

@@ -277,29 +277,36 @@ class Checkpoint:
         self.identity = dict(identity)
         self.meta_path = self.directory / "meta.json"
         self.segments_path = self.directory / "segments.jsonl"
-        self._write_meta()
+        self._segments = self.load()
+        self._created = self._read_meta().get("created") or datetime.now().isoformat(timespec="seconds")
 
-    def _count_segments(self) -> int:
-        return len(self.load()) if self.segments_path.exists() else 0
+    def _read_meta(self) -> dict:
+        if not self.meta_path.exists():
+            return {}
+        try:
+            return json.loads(self.meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
 
-    def _write_meta(self) -> None:
-        meta = {
-            "identity": self.identity,
-            "created": datetime.now().isoformat(timespec="seconds"),
-            "segments": self._count_segments(),
-        }
+    def _write_meta(self, audio_length: float | None = None) -> None:
+        meta = self._read_meta()
+        meta.setdefault("identity", self.identity)
+        meta["created"] = meta.get("created") or self._created
+        meta["segments"] = len(self._segments)
+        if audio_length is not None:
+            meta["audio_length"] = audio_length
         temp_path = self.meta_path.with_suffix(".json.tmp")
         temp_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(temp_path, self.meta_path)
 
     def same_source(self, identity: dict) -> bool:
         """保存済みの identity と互換なら True(部分一致でよい)。"""
-        if not identity or not self.meta_path.exists():
+        if not identity:
             return False
-        try:
-            stored = json.loads(self.meta_path.read_text(encoding="utf-8")).get("identity", {})
-        except Exception:
-            return False
+        meta = self._read_meta()
+        if not meta:
+            return not self._segments
+        stored = meta.get("identity", {})
         return all(stored.get(key) == value for key, value in identity.items())
 
     def load(self) -> dict[int, dict]:
@@ -325,11 +332,14 @@ class Checkpoint:
             segments_file.write(line)
             segments_file.flush()
             os.fsync(segments_file.fileno())
+        self._segments[int(segment["index"])] = segment
         self._write_meta()
 
+    def note_audio_length(self, seconds: float) -> None:
+        self._write_meta(audio_length=float(seconds))
+
     def write_outputs(self) -> tuple[Path, Path]:
-        done = self.load()
-        segments = [done[index] for index in sorted(done)]
+        segments = [self._segments[index] for index in sorted(self._segments)]
         txt_path = self.directory / "transcript.txt"
         srt_path = self.directory / "transcript.srt"
         txt_path.write_text(build_txt(segments), encoding="utf-8")
@@ -499,7 +509,7 @@ def unmute_if_needed(module, m3u8_url: str, workdir) -> Path:
 
 def build_ffmpeg_command(ffmpeg_path, playlist_path, wav_path) -> list[str]:
     return [
-        str(ffmpeg_path), "-y",
+        str(ffmpeg_path), "-y", "-nostdin",
         "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
         "-i", str(playlist_path),
         "-vn", "-ac", "1", "-ar", str(SAMPLE_RATE),
@@ -519,13 +529,18 @@ def decode_playlist_text(text: str, validate, decode_run) -> tuple[np.ndarray, d
         valid_flags = [uri in valid_set for uri in uris]
     missing = sum(1 for flag in valid_flags if not flag)
     stats = {"missing": missing, "segments": len(segments)}
+    if segments and missing == len(segments):
+        raise RuntimeError("利用可能なセグメントがありません。")
     if missing == 0:
-        return np.asarray(decode_run(header, uris), dtype=np.float32), stats
+        return np.asarray(decode_run(header, segments), dtype=np.float32), stats
 
     plan = plan_timeline(segments, valid_flags)
+    duration_by_uri = {}
+    for duration, uri in segments:
+        duration_by_uri.setdefault(uri, duration)
 
     def run(uris_subset):
-        return decode_run(header, uris_subset)
+        return decode_run(header, [(duration_by_uri.get(uri, 0.0), uri) for uri in uris_subset])
 
     def make_silence(seconds):
         return np.zeros(int(round(seconds * SAMPLE_RATE)), dtype=np.float32)
@@ -533,7 +548,7 @@ def decode_playlist_text(text: str, validate, decode_run) -> tuple[np.ndarray, d
     return assemble_pcm(plan, run, make_silence), stats
 
 
-def run_ffmpeg_decode(module, header: list[str], uris: list[str], workdir) -> np.ndarray:
+def run_ffmpeg_decode(module, header: list[str], segments: list[tuple[float, str]], workdir) -> np.ndarray:
     """セグメント列を ffmpeg で 16 kHz mono PCM にデコードする。"""
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
@@ -541,9 +556,17 @@ def run_ffmpeg_decode(module, header: list[str], uris: list[str], workdir) -> np
     playlist_path = workdir / f"_decode_{token}.m3u8"
     wav_path = workdir / f"_decode_{token}.wav"
 
-    lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:10", "#EXT-X-MEDIA-SEQUENCE:0"]
-    lines.extend(line for line in header if line.startswith("#EXT-X-MAP"))
-    lines.extend(uris)
+    lines = ["#EXTM3U"]
+    seen = {"#EXTM3U"}
+    for line in header:
+        if line in seen or line == "#EXT-X-ENDLIST":
+            continue
+        seen.add(line)
+        lines.append(line)
+    for duration, uri in segments:
+        lines.append(f"#EXTINF:{duration},")
+        lines.append(uri)
+    lines.append("#EXT-X-ENDLIST")
     playlist_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     try:
@@ -560,6 +583,16 @@ def run_ffmpeg_decode(module, header: list[str], uris: list[str], workdir) -> np
                 path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+def decode_remote_m3u8_to_wav(m3u8_url: str, wav_path, ffmpeg_path: str = "ffmpeg") -> None:
+    """VodRecovery が無い環境向け: m3u8 URL を ffmpeg に直接渡して WAV にする。"""
+    wav_path = Path(wav_path)
+    command = build_ffmpeg_command(ffmpeg_path, m3u8_url, wav_path)
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        tail = (result.stderr or "").strip()[-500:]
+        raise RuntimeError(f"ffmpeg failed ({result.returncode}): {tail}")
 
 
 def decode_hls_to_wav(module, playlist_path, wav_path, validate: bool = True, workdir=None) -> dict:
@@ -583,7 +616,11 @@ def decode_hls_to_wav(module, playlist_path, wav_path, validate: bool = True, wo
         return run_ffmpeg_decode(module, header, uris, workdir)
 
     samples, stats = decode_playlist_text(text, validate_fn, decode_run)
-    write_wav(wav_path, samples)
+    if samples.size == 0 or not np.any(samples):
+        raise RuntimeError("音声が空でした(全セグメント欠損または無音)。")
+    temp_path = wav_path.with_name(wav_path.name + ".tmp")
+    write_wav(temp_path, samples)
+    os.replace(temp_path, wav_path)
     if stats["missing"]:
         print(f"{stats['missing']} 個のセグメントが欠損していたため無音で埋めました。")
     return stats
@@ -747,6 +784,16 @@ def finalize_audio(workdir, success: bool, keep_audio: bool) -> None:
             print(f"削除できませんでした: {path} ({error})")
 
 
+def max_segment_seconds(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("数値で指定してください")
+    if not 0 < number <= 60:
+        raise argparse.ArgumentTypeError("0 より大きく 60 以下で指定してください")
+    return number
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Twitch 配信の音声を日本語文字起こしする")
     parser.add_argument("streamer", nargs="?", help="Twitch ユーザー名")
@@ -756,7 +803,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-dir", help="Kanaria モデルのキャッシュ先")
     parser.add_argument("--encoder", choices=("q8", "fp32"), default="q8")
     parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--max-segment", type=float, default=50.0)
+    parser.add_argument("--max-segment", type=max_segment_seconds, default=50.0)
     parser.add_argument("--vad-threshold", type=float, default=None, help="VAD しきい値 dBFS")
     parser.add_argument("--keep-audio", action="store_true", help="文字起こし後も音声を残す")
     parser.add_argument("--no-srt", action="store_true")
@@ -842,7 +889,10 @@ def main(argv=None) -> int:
             print(f"✖ m3u8 の取得に失敗しました: {error}")
             m3u8_url = None
         if not m3u8_url:
-            m3u8_url = input("m3u8 URL を入力してください(空で中止): ").strip() or None
+            try:
+                m3u8_url = input("m3u8 URL を入力してください(空で中止): ").strip() or None
+            except EOFError:
+                m3u8_url = None
         if not m3u8_url:
             return 2
         m3u8_url = pick_audio_quality(module, m3u8_url, url_available)
@@ -855,6 +905,7 @@ def main(argv=None) -> int:
     model_dir = Path(args.model_dir) if args.model_dir else script_dir / "models" / "kanaria-v1.0"
     identity = {
         "vod_id": vod_id,
+        "m3u8": m3u8_url,
         "model": MODEL_REPO_ID,
         "revision": MODEL_REVISION,
         "encoder": args.encoder,
@@ -875,17 +926,19 @@ def main(argv=None) -> int:
     try:
         if not audio_path.exists():
             if module is None:
-                print("✖ VodRecovery が無いため音声を取得できません。")
-                return 2
-            print("\nローカルプレイリストを準備します...")
-            with redirect_default_directory(module, workdir):
-                playlist_path = unmute_if_needed(module, m3u8_url, workdir)
-            print(f"プレイリスト: {playlist_path}")
-            print("音声を 16 kHz モノラル WAV にデコードします...")
-            decode_hls_to_wav(module, playlist_path, audio_path, validate=not args.no_validate, workdir=workdir)
+                print("VodRecovery が無いため、m3u8 URL から直接音声をデコードします...")
+                decode_remote_m3u8_to_wav(m3u8_url, audio_path)
+            else:
+                print("\nローカルプレイリストを準備します...")
+                with redirect_default_directory(module, workdir):
+                    playlist_path = unmute_if_needed(module, m3u8_url, workdir)
+                print(f"プレイリスト: {playlist_path}")
+                print("音声を 16 kHz モノラル WAV にデコードします...")
+                decode_hls_to_wav(module, playlist_path, audio_path, validate=not args.no_validate, workdir=workdir)
 
         samples = read_wav_samples(audio_path)
         print(f"音声長: {format_hms(len(samples) / SAMPLE_RATE)}")
+        checkpoint.note_audio_length(len(samples) / SAMPLE_RATE)
         segments = detect_speech_segments(samples, max_segment=args.max_segment, threshold_db=args.vad_threshold)
         print(f"発話区間: {len(segments)}")
         if not segments:
