@@ -259,3 +259,63 @@ def test_compute_fbank_shape():
     pytest.importorskip("kaldi_native_fbank")
     features = tt.compute_fbank(np.zeros(16000, dtype=np.float32))
     assert features.shape == (100, 80)
+
+
+class FakeASR:
+    def __init__(self):
+        self.seen = []
+
+    def transcribe(self, samples):
+        self.seen.append(len(samples))
+        return f"text{len(self.seen)}"
+
+
+def test_transcribe_segments_resumes(tmp_path):
+    cp = tt.Checkpoint(tmp_path, {"vod_id": "1"})
+    cp.append({"index": 0, "start": 0.0, "end": 1.0, "text": "done"})
+    segments = [(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)]
+    asr = FakeASR()
+    processed = tt.transcribe_segments(np.zeros(3 * tt.SAMPLE_RATE, dtype=np.float32), segments, asr, cp, progress=lambda *a: None)
+    assert processed == 2
+    assert len(asr.seen) == 2
+    assert sorted(cp.load()) == [0, 1, 2]
+
+
+def test_build_arg_parser_defaults():
+    args = tt.build_arg_parser().parse_args([])
+    assert args.output == "transcripts"
+    assert args.encoder == "q8"
+    assert args.max_segment == 50.0
+    assert args.keep_audio is False
+
+
+def test_finalize_audio_only_deletes_on_success(tmp_path):
+    audio = tmp_path / "audio.wav"
+    playlist = tmp_path / "streamer_123.m3u8"
+    audio.write_bytes(b"x")
+    playlist.write_text("#EXTM3U", encoding="utf-8")
+
+    tt.finalize_audio(tmp_path, success=False, keep_audio=False)
+    assert audio.exists() and playlist.exists()
+
+    tt.finalize_audio(tmp_path, success=True, keep_audio=True)
+    assert audio.exists()
+
+    tt.finalize_audio(tmp_path, success=True, keep_audio=False)
+    assert not audio.exists() and not playlist.exists()
+
+
+def test_resolve_inputs_direct_m3u8():
+    args = tt.build_arg_parser().parse_args(["--m3u8", "https://cdn/x/index-dvr.m3u8"])
+    result = tt.resolve_inputs(args, module=None, input_fn=lambda p="": "")
+    assert result["m3u8"] == "https://cdn/x/index-dvr.m3u8"
+
+
+def test_resolve_inputs_vod_id_metadata():
+    fake = SimpleNamespace(fetch_twitch_data=lambda vid: {
+        "data": {"video": {"createdAt": "2026-12-01T10:00:00Z", "owner": {"login": "SomeStreamer"}}}
+    })
+    args = tt.build_arg_parser().parse_args(["--vod-id", "123"])
+    result = tt.resolve_inputs(args, fake, input_fn=lambda p="": "")
+    assert result["streamer"] == "somestreamer"
+    assert result["timestamp"] == "2026-12-01 10:00:00"

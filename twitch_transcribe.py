@@ -7,8 +7,10 @@ VodRecovery と同じフォルダに置いて使う独立スクリプト。
 モデル: Parakeet-Inc/kanaria (Apache-2.0)
 """
 
+import argparse
 import asyncio
 import contextlib
+import hashlib
 import importlib.util
 import json
 import math
@@ -16,6 +18,7 @@ import os
 import subprocess
 import sys
 import time
+import urllib.request
 import wave
 from datetime import datetime, timezone
 from pathlib import Path
@@ -685,3 +688,220 @@ class KanariaASR:
             )[0]
 
         return greedy_decode(frames, int(lengths[0]), decoder_fn, joiner_fn, self.id_to_token)
+
+
+def url_available(url: str) -> bool:
+    request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return 200 <= response.status < 400
+    except Exception:
+        return False
+
+
+def transcribe_segments(samples: np.ndarray, segments: list[tuple[float, float]], asr, checkpoint: Checkpoint, progress=print) -> int:
+    """未処理の区間だけ ASR にかけ、区間ごとにチェックポイントへ書く。"""
+    done = checkpoint.load()
+    processed = 0
+    total = len(segments)
+    for index, (start, end) in enumerate(segments):
+        if index in done:
+            continue
+        chunk = samples[int(start * SAMPLE_RATE):int(end * SAMPLE_RATE)]
+        text = asr.transcribe(chunk)
+        checkpoint.append({"index": index, "start": float(start), "end": float(end), "text": text})
+        processed += 1
+        progress(f"[{index + 1}/{total}] {format_hms(start)} {text}")
+    return processed
+
+
+def finalize_audio(workdir, success: bool, keep_audio: bool) -> None:
+    """成功時のみ音声と一時プレイリストを削除する。"""
+    if not success or keep_audio:
+        return
+    workdir = Path(workdir)
+    targets = [workdir / "audio.wav", *workdir.glob("*.m3u8")]
+    for path in targets:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            print(f"削除できませんでした: {path} ({error})")
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Twitch 配信の音声を日本語文字起こしする")
+    parser.add_argument("streamer", nargs="?", help="Twitch ユーザー名")
+    parser.add_argument("--vod-id", help="VOD ID(Recent 一覧を飛ばす)")
+    parser.add_argument("--m3u8", help="m3u8 URL を直接指定")
+    parser.add_argument("--output", default="transcripts", help="出力ディレクトリ")
+    parser.add_argument("--model-dir", help="Kanaria モデルのキャッシュ先")
+    parser.add_argument("--encoder", choices=("q8", "fp32"), default="q8")
+    parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--max-segment", type=float, default=50.0)
+    parser.add_argument("--vad-threshold", type=float, default=None, help="VAD しきい値 dBFS")
+    parser.add_argument("--keep-audio", action="store_true", help="文字起こし後も音声を残す")
+    parser.add_argument("--no-srt", action="store_true")
+    parser.add_argument("--fresh", action="store_true", help="チェックポイントを無視して最初から")
+    parser.add_argument("--no-validate", action="store_true", help="セグメント検証を省略")
+    return parser
+
+
+def resolve_inputs(args, module, input_fn=input) -> dict:
+    """CLI 引数と対話から streamer / vod_id / timestamp / m3u8 を決める。"""
+    m3u8 = args.m3u8
+    streamer = (args.streamer or "").strip().lower() or None
+    vod_id = str(args.vod_id) if args.vod_id else None
+    timestamp = None
+
+    if vod_id and module is not None and not m3u8:
+        meta = get_stream_metadata_by_id(module, vod_id)
+        if meta:
+            streamer_from_id, timestamp = meta
+            streamer = streamer or streamer_from_id
+
+    if not m3u8 and module is not None:
+        if not streamer:
+            streamer = (input_fn("Twitch ユーザー名: ") or "").strip().lower()
+        if not vod_id:
+            streams = list_recent_streams(module, streamer)
+            if not streams:
+                raise RuntimeError(f"'{streamer}' の配信が見つかりませんでした。")
+            selected = select_stream_interactive(streams, input_fn=input_fn)
+            if selected is None:
+                raise RuntimeError("配信選択がキャンセルされました。")
+            vod_id = str(selected.get("stream_id") or "")
+            timestamp = selected.get("dt_utc")
+
+    if not m3u8 and (not streamer or not vod_id or not timestamp):
+        raise ValueError("配信を特定できませんでした。--m3u8 で直接指定してください。")
+    return {"streamer": streamer, "vod_id": vod_id, "timestamp": timestamp, "m3u8": m3u8}
+
+
+def main(argv=None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    script_dir = Path(__file__).resolve().parent
+
+    module = None
+    vod_file = find_vod_recovery_file(script_dir)
+    if vod_file is not None:
+        try:
+            module = load_vod_recovery_module(vod_file)
+        except Exception as error:
+            print(f"VodRecovery を読み込めませんでした: {error}")
+
+    try:
+        inputs = resolve_inputs(args, module)
+    except (ValueError, RuntimeError) as error:
+        print(f"✖ {error}")
+        return 2
+
+    m3u8_url = inputs["m3u8"]
+    streamer = inputs["streamer"]
+    vod_id = inputs["vod_id"]
+    if module is not None and m3u8_url:
+        if not streamer:
+            try:
+                streamer = module.parse_streamer_from_m3u8_link(m3u8_url)
+            except Exception:
+                pass
+        if not vod_id:
+            try:
+                vod_id = module.parse_video_id_from_m3u8_link(m3u8_url)
+            except Exception:
+                pass
+    streamer = streamer or "manual"
+    vod_id = str(vod_id or hashlib.sha1((m3u8_url or "").encode("utf-8")).hexdigest()[:8])
+
+    if not m3u8_url:
+        if module is None:
+            print("✖ VodRecovery が見つからないため m3u8 を解決できません。--m3u8 を指定してください。")
+            return 2
+        print(f"\nVOD {vod_id} の m3u8 を検索します...")
+        try:
+            m3u8_url = module.run_vod_recovery(streamer, vod_id, inputs["timestamp"])
+        except Exception as error:
+            print(f"✖ m3u8 の取得に失敗しました: {error}")
+            m3u8_url = None
+        if not m3u8_url:
+            m3u8_url = input("m3u8 URL を入力してください(空で中止): ").strip() or None
+        if not m3u8_url:
+            return 2
+        m3u8_url = pick_audio_quality(module, m3u8_url, url_available)
+
+    workdir = Path(args.output) / streamer / vod_id
+    workdir.mkdir(parents=True, exist_ok=True)
+    audio_path = workdir / "audio.wav"
+    print(f"作業ディレクトリ: {workdir}")
+
+    model_dir = Path(args.model_dir) if args.model_dir else script_dir / "models" / "kanaria-v1.0"
+    identity = {
+        "vod_id": vod_id,
+        "model": MODEL_REPO_ID,
+        "revision": MODEL_REVISION,
+        "encoder": args.encoder,
+        "sample_rate": SAMPLE_RATE,
+        "vad": {"max_segment": args.max_segment, "threshold": args.vad_threshold},
+    }
+    if args.fresh:
+        for name in ("segments.jsonl", "meta.json"):
+            try:
+                (workdir / name).unlink()
+            except FileNotFoundError:
+                pass
+    checkpoint = Checkpoint(workdir, identity)
+    if checkpoint.load() and not checkpoint.same_source(identity):
+        print("✖ 前回と設定が違うチェックポイントがあります。--fresh で最初からやり直してください。")
+        return 2
+
+    try:
+        if not audio_path.exists():
+            if module is None:
+                print("✖ VodRecovery が無いため音声を取得できません。")
+                return 2
+            print("\nローカルプレイリストを準備します...")
+            with redirect_default_directory(module, workdir):
+                playlist_path = unmute_if_needed(module, m3u8_url, workdir)
+            print(f"プレイリスト: {playlist_path}")
+            print("音声を 16 kHz モノラル WAV にデコードします...")
+            decode_hls_to_wav(module, playlist_path, audio_path, validate=not args.no_validate, workdir=workdir)
+
+        samples = read_wav_samples(audio_path)
+        print(f"音声長: {format_hms(len(samples) / SAMPLE_RATE)}")
+        segments = detect_speech_segments(samples, max_segment=args.max_segment, threshold_db=args.vad_threshold)
+        print(f"発話区間: {len(segments)}")
+        if not segments:
+            print("✖ 発話区間が見つかりませんでした。")
+            return 1
+
+        print("モデルを読み込みます...")
+        asr = KanariaASR(ensure_model_files(model_dir, args.encoder), encoder=args.encoder, threads=args.threads)
+        transcribe_segments(samples, segments, asr, checkpoint)
+        txt_path, srt_path = checkpoint.write_outputs()
+        if args.no_srt:
+            srt_path.unlink(missing_ok=True)
+        finalize_audio(workdir, success=True, keep_audio=args.keep_audio)
+        print(f"\n✓ 完了: {txt_path}")
+        if not args.no_srt:
+            print(f"  SRT: {srt_path}")
+        return 0
+    except KeyboardInterrupt:
+        try:
+            checkpoint.write_outputs()
+        except Exception:
+            pass
+        print("\n中断しました。同じコマンドで再開できます。")
+        return 130
+    except Exception as error:
+        try:
+            checkpoint.write_outputs()
+        except Exception:
+            pass
+        print(f"✖ 失敗しました: {error}")
+        print(f"  音声は削除せず残しています: {audio_path}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
