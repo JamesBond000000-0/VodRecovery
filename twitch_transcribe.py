@@ -7,10 +7,13 @@ VodRecovery と同じフォルダに置いて使う独立スクリプト。
 モデル: Parakeet-Inc/kanaria (Apache-2.0)
 """
 
+import importlib.util
 import json
+import math
 import os
+import sys
 import wave
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -301,3 +304,112 @@ class Checkpoint:
         txt_path.write_text(build_txt(segments), encoding="utf-8")
         srt_path.write_text(build_srt(segments), encoding="utf-8")
         return txt_path, srt_path
+
+
+def find_vod_recovery_file(script_dir) -> Path | None:
+    """同じフォルダの VodRecovery 本体を探す(main スクリプト優先)。"""
+    script_dir = Path(script_dir)
+    for name in ("vod_recovery.py", "vod_recovery-fork2.py"):
+        candidate = script_dir / name
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def load_vod_recovery_module(path):
+    """VodRecovery を import し、対話プロンプトを無効化する。"""
+    path = Path(path)
+    spec = importlib.util.spec_from_file_location("vod_recovery_bridge", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load VodRecovery from {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    module.CLI_MODE = True
+    if hasattr(module, "BULK_RECOVERY_MODE"):
+        module.BULK_RECOVERY_MODE = True
+    return module
+
+
+def list_recent_streams(module, streamer: str) -> list[dict]:
+    """Recent 配信(VOD)一覧。取得できなければ空リスト。"""
+    try:
+        streams = module.fetch_recent_streams_api(streamer)
+    except Exception:
+        return []
+    return streams or []
+
+
+def select_stream_interactive(streams: list[dict], input_fn=input) -> dict | None:
+    """Recent 配信を 10 件/ページで表示し、番号で選ばせる。"""
+    if not streams:
+        return None
+    page_size = 10
+    page_count = max(1, math.ceil(len(streams) / page_size))
+    page = 0
+    while True:
+        start = page * page_size
+        chunk = streams[start:start + page_size]
+        print(f"\nRecent streams ({page + 1}/{page_count}):")
+        for number, stream in enumerate(chunk, start=1):
+            when = stream.get("dt_local") or stream.get("dt_utc") or ""
+            title = stream.get("title") or ""
+            duration = stream.get("duration")
+            duration_text = f" ({duration:.1f}h)" if isinstance(duration, (int, float)) else ""
+            print(f"  {number}. {when}  {title}{duration_text}")
+        if page_count > 1:
+            print("  n) 次のページ  p) 前のページ")
+        answer = (input_fn("\n番号を選択 (空で中止): ") or "").strip().lower()
+        if not answer:
+            return None
+        if answer == "n" and page < page_count - 1:
+            page += 1
+            continue
+        if answer == "p" and page > 0:
+            page -= 1
+            continue
+        if answer.isdigit():
+            number = int(answer)
+            if 1 <= number <= len(chunk):
+                return chunk[number - 1]
+        print("無効な選択です。")
+
+
+def get_stream_metadata_by_id(module, vod_id: str) -> tuple[str, str] | None:
+    """VOD ID から (streamer, "YYYY-MM-DD HH:MM:SS") を引く。"""
+    try:
+        data = module.fetch_twitch_data(str(vod_id))
+    except Exception:
+        return None
+    if not data:
+        return None
+    video = (data.get("data") or {}).get("video")
+    if not video:
+        return None
+    login = ((video.get("owner") or {}).get("login") or "").lower()
+    created_at = video.get("createdAt")
+    if not login or not created_at:
+        return None
+    try:
+        moment = datetime.fromisoformat(created_at.replace("Z", "+00:00")).astimezone(timezone.utc)
+    except ValueError:
+        return None
+    return login, moment.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def pick_audio_quality(module, m3u8_url: str, url_available) -> str:
+    """文字起こし用に低帯域の音声品質を選ぶ(見つからなければ元 URL)。"""
+    try:
+        found = module.detect_m3u8_quality(m3u8_url)
+    except Exception:
+        found = None
+    if not found or f"/{found}/" not in m3u8_url:
+        return m3u8_url
+    for quality in ("audio_only", "160p30", "360p30"):
+        candidate = m3u8_url.replace(f"/{found}/", f"/{quality}/")
+        try:
+            if url_available(candidate):
+                return candidate
+        except Exception:
+            continue
+    return m3u8_url

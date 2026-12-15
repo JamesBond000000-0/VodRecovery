@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from types import SimpleNamespace
 
 import twitch_transcribe as tt
 
@@ -139,3 +140,49 @@ def test_checkpoint_ignores_malformed_last_line_and_other_source(tmp_path):
 
     assert sorted(tt.Checkpoint(tmp_path, identity).load()) == [0]
     assert tt.Checkpoint(tmp_path, identity).same_source({"vod_id": "999"}) is False
+
+
+def test_select_stream_interactive_paging():
+    streams = [{"stream_id": str(i), "dt_utc": "2026-12-01 00:00:00", "title": f"t{i}", "duration": 1.0} for i in range(12)]
+    answers = iter(["n", "1", ""])
+    picked = tt.select_stream_interactive(streams, input_fn=lambda prompt="": next(answers))
+    assert picked["stream_id"] == "10"
+
+
+def test_get_stream_metadata_by_id():
+    fake = SimpleNamespace(fetch_twitch_data=lambda vod_id: {
+        "data": {"video": {"createdAt": "2026-12-01T10:00:00Z", "owner": {"login": "SomeStreamer"}}}
+    })
+    assert tt.get_stream_metadata_by_id(fake, "123") == ("somestreamer", "2026-12-01 10:00:00")
+
+
+def test_pick_audio_quality_prefers_audio_only():
+    fake = SimpleNamespace(detect_m3u8_quality=lambda url: "720p60")
+    seen = []
+    def available(url):
+        seen.append(url)
+        return "audio_only" in url
+    result = tt.pick_audio_quality(fake, "https://cdn/x/720p60/index-dvr.m3u8", available)
+    assert "/audio_only/" in result
+    assert len(seen) == 1
+
+
+def test_find_vod_recovery_file_prefers_main_script(tmp_path):
+    assert tt.find_vod_recovery_file(tmp_path) is None
+    (tmp_path / "vod_recovery-fork2.py").write_text("", encoding="utf-8")
+    assert tt.find_vod_recovery_file(tmp_path).name == "vod_recovery-fork2.py"
+    (tmp_path / "vod_recovery.py").write_text("", encoding="utf-8")
+    assert tt.find_vod_recovery_file(tmp_path).name == "vod_recovery.py"
+
+
+def test_load_vod_recovery_module_sets_noninteractive_flags(tmp_path):
+    path = tmp_path / "fake_vod.py"
+    path.write_text("CLI_MODE = False\nBULK_RECOVERY_MODE = False\n", encoding="utf-8")
+    module = tt.load_vod_recovery_module(path)
+    assert module.CLI_MODE is True
+    assert module.BULK_RECOVERY_MODE is True
+
+
+def test_list_recent_streams_handles_none():
+    fake = SimpleNamespace(fetch_recent_streams_api=lambda name: None)
+    assert tt.list_recent_streams(fake, "someone") == []
