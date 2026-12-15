@@ -1,0 +1,4 @@
+numpy
+onnxruntime
+kaldi-native-fbank
+huggingface_hub
