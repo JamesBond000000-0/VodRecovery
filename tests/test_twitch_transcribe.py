@@ -420,3 +420,19 @@ def test_max_segment_must_be_positive_and_at_most_60():
     with pytest.raises(SystemExit):
         tt.build_arg_parser().parse_args(["--max-segment", "61"])
 
+
+
+def test_resolve_m3u8_url_prefers_vod_metadata():
+    fake = SimpleNamespace(
+        get_vod_or_highlight_url=lambda vid: ("https://cdn/x/chunked/index-dvr.m3u8", "t", None),
+        run_vod_recovery=lambda *a: "https://cdn/y/index-dvr.m3u8",
+    )
+    assert tt.resolve_m3u8_url(fake, "s", "1", "2026-01-01 00:00:00") == "https://cdn/x/chunked/index-dvr.m3u8"
+
+
+def test_resolve_m3u8_url_falls_back_to_search():
+    fake = SimpleNamespace(
+        get_vod_or_highlight_url=lambda vid: (None, None, None),
+        run_vod_recovery=lambda *a: "https://cdn/y/index-dvr.m3u8",
+    )
+    assert tt.resolve_m3u8_url(fake, "s", "1", "2026-01-01 00:00:00") == "https://cdn/y/index-dvr.m3u8"

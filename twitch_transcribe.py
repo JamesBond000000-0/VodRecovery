@@ -438,6 +438,20 @@ def get_stream_metadata_by_id(module, vod_id: str) -> tuple[str, str] | None:
     return login, moment.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def resolve_m3u8_url(module, streamer: str, vod_id: str, timestamp: str | None) -> str | None:
+    """VOD の m3u8 を解決する。まず GQL メタデータ経由、だめなら総当たり検索。"""
+    try:
+        resolved, _title, _started = module.get_vod_or_highlight_url(vod_id)
+    except Exception:
+        resolved = None
+    if resolved:
+        return resolved
+    try:
+        return module.run_vod_recovery(streamer, vod_id, timestamp)
+    except Exception:
+        return None
+
+
 def pick_audio_quality(module, m3u8_url: str, url_available) -> str:
     """文字起こし用に低帯域の音声品質を選ぶ(見つからなければ元 URL)。"""
     try:
@@ -884,7 +898,7 @@ def main(argv=None) -> int:
             return 2
         print(f"\nVOD {vod_id} の m3u8 を検索します...")
         try:
-            m3u8_url = module.run_vod_recovery(streamer, vod_id, inputs["timestamp"])
+            m3u8_url = resolve_m3u8_url(module, streamer, vod_id, inputs["timestamp"])
         except Exception as error:
             print(f"✖ m3u8 の取得に失敗しました: {error}")
             m3u8_url = None
