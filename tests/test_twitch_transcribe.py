@@ -532,3 +532,45 @@ def test_resolve_inputs_vod_id_from_vodvod_list():
     result = tt.resolve_inputs(args, fake, input_fn=lambda p="": "")
     assert result["timestamp"] == "2026-12-16 01:57:37"
     assert result["streamer"] == "twitchreo"
+
+
+class FakeFireRedVad:
+    def segment(self, path):
+        return iter([(1.0, 2.0), (2.0, 2.05), (10.0, 70.0)])
+
+
+def test_detect_speech_segments_firered_filters_and_splits(tmp_path):
+    segments = tt.detect_speech_segments_firered(
+        np.zeros(16000 * 80, dtype=np.float32), FakeFireRedVad(), workdir=tmp_path
+    )
+    assert (1.0, 2.0) in segments
+    assert all(end - start >= tt.MIN_SEGMENT_SECONDS for start, end in segments)
+    assert all(end - start <= 50.0 + 1e-6 for start, end in segments)
+    assert not list(tmp_path.glob("*.wav"))
+
+
+def test_load_firered_vad(monkeypatch):
+    monkeypatch.setattr(tt, "onnx_asr", SimpleNamespace(load_vad=lambda name: f"vad:{name}"))
+    assert tt.load_firered_vad() == "vad:firered-vad"
+
+
+def test_compare_vad_segments_multi():
+    result = tt.compare_vad_segments_multi({
+        "energy": [(0.0, 10.0)],
+        "silero": [(5.0, 15.0)],
+        "firered": [(0.0, 5.0)],
+    })
+    assert result["summaries"]["energy"]["speech_seconds"] == 10.0
+    assert result["pairwise"]["energy|silero"]["overlap_seconds"] == 5.0
+    assert result["pairwise"]["energy|silero"]["union_seconds"] == 15.0
+    assert abs(result["pairwise"]["energy|firered"]["jaccard"] - 0.5) < 1e-9
+
+
+def test_compare_transcripts_multi():
+    energy = [{"start": 0.0, "end": 5.0, "text": "あ"}]
+    silero = [{"start": 0.0, "end": 5.0, "text": "あ"}]
+    firered = [{"start": 0.0, "end": 5.0, "text": "い"}]
+    result = tt.compare_transcripts_multi({"energy": energy, "silero": silero, "firered": firered})
+    assert result["bins"] == 1
+    assert result["pairwise"]["energy|silero"]["exact_match_rate"] == 1.0
+    assert result["pairwise"]["energy|firered"]["exact_match_rate"] == 0.0

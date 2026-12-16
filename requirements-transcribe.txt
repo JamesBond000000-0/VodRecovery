@@ -2,3 +2,4 @@ numpy
 onnxruntime
 kaldi-native-fbank
 huggingface_hub
+onnx-asr[cpu,hub]

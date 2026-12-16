@@ -30,6 +30,7 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import wave
@@ -42,6 +43,11 @@ try:
     from huggingface_hub import snapshot_download
 except ImportError:  # モデル取得時まで遅延させたい場合のフォールバック
     snapshot_download = None
+
+try:
+    import onnx_asr
+except ImportError:
+    onnx_asr = None
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -852,7 +858,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--max-segment", type=max_segment_seconds, default=50.0)
     parser.add_argument("--vad-threshold", type=float, default=None, help="VAD しきい値 dBFS")
-    parser.add_argument("--vad", choices=("energy", "silero"), default="energy", help="VAD の種類")
+    parser.add_argument("--vad", choices=("energy", "silero", "firered"), default="energy", help="VAD の種類")
     parser.add_argument("--compare-vad", action="store_true", help="energy と silero の両方で文字起こしして比較")
     parser.add_argument("--keep-audio", action="store_true", help="文字起こし後も音声を残す")
     parser.add_argument("--no-srt", action="store_true")
@@ -997,23 +1003,29 @@ def main(argv=None) -> int:
         if args.compare_vad:
             print("Silero VAD モデルを準備します...")
             silero_session = load_silero_session(ensure_silero_model(script_dir / "models" / "silero-vad"))
-            energy_segments = detect_speech_segments(samples, max_segment=args.max_segment, threshold_db=args.vad_threshold)
-            silero_segments = detect_speech_segments_silero(samples, silero_session, max_segment=args.max_segment)
-            print(f"energy: {len(energy_segments)} 区間 / silero: {len(silero_segments)} 区間")
-            if not energy_segments and not silero_segments:
+            print("FireRedVAD モデルを準備します...")
+            firered_vad = load_firered_vad()
+            segment_sets = {
+                "energy": detect_speech_segments(samples, max_segment=args.max_segment, threshold_db=args.vad_threshold),
+                "silero": detect_speech_segments_silero(samples, silero_session, max_segment=args.max_segment),
+                "firered": detect_speech_segments_firered(samples, firered_vad, max_segment=args.max_segment, workdir=workdir),
+            }
+            for name, segment_list in segment_sets.items():
+                print(f"{name}: {len(segment_list)} 区間")
+            if not any(segment_sets.values()):
                 print("✖ 発話区間が見つかりませんでした。")
                 return 1
             print("モデルを読み込みます...")
             asr = KanariaASR(ensure_model_files(model_dir, args.encoder), encoder=args.encoder, threads=args.threads)
             compare_root = workdir / "compare"
             results = {}
-            for name, segment_list in (("energy", energy_segments), ("silero", silero_segments)):
+            for name, segment_list in segment_sets.items():
                 compare_checkpoint = Checkpoint(compare_root / name, {**identity, "vad_kind": name})
                 transcribe_segments(samples, segment_list, asr, compare_checkpoint)
                 compare_checkpoint.write_outputs()
                 results[name] = list(compare_checkpoint.load().values())
-            vad_stats = compare_vad_segments(energy_segments, silero_segments)
-            transcript_stats = compare_transcripts(results["energy"], results["silero"])
+            vad_stats = compare_vad_segments_multi(segment_sets)
+            transcript_stats = compare_transcripts_multi(results)
             report_path = write_vad_comparison(workdir / "vad_comparison.txt", vad_stats, transcript_stats)
             finalize_audio(workdir, success=True, keep_audio=args.keep_audio)
             print(f"\n✓ 比較完了: {report_path}")
@@ -1022,6 +1034,9 @@ def main(argv=None) -> int:
         if args.vad == "silero":
             silero_session = load_silero_session(ensure_silero_model(script_dir / "models" / "silero-vad"))
             segments = detect_speech_segments_silero(samples, silero_session, max_segment=args.max_segment)
+        elif args.vad == "firered":
+            firered_vad = load_firered_vad()
+            segments = detect_speech_segments_firered(samples, firered_vad, max_segment=args.max_segment, workdir=workdir)
         else:
             segments = detect_speech_segments(samples, max_segment=args.max_segment, threshold_db=args.vad_threshold)
         print(f"発話区間: {len(segments)}")
@@ -1161,19 +1176,37 @@ def _intersection_seconds(a: list[tuple[float, float]], b: list[tuple[float, flo
 
 
 def compare_vad_segments(energy: list[tuple[float, float]], silero: list[tuple[float, float]]) -> dict:
-    merged_energy = _merged_intervals(energy)
-    merged_silero = _merged_intervals(silero)
-    overlap = _intersection_seconds(merged_energy, merged_silero)
-    energy_seconds = sum(end - start for start, end in merged_energy)
-    silero_seconds = sum(end - start for start, end in merged_silero)
-    union = energy_seconds + silero_seconds - overlap
+    multi = compare_vad_segments_multi({"energy": energy, "silero": silero})
+    pair = multi["pairwise"]["energy|silero"]
     return {
-        "energy": summarize_segments(energy),
-        "silero": summarize_segments(silero),
-        "overlap_seconds": overlap,
-        "union_seconds": union,
-        "jaccard": overlap / union if union else 0.0,
+        "energy": multi["summaries"]["energy"],
+        "silero": multi["summaries"]["silero"],
+        "overlap_seconds": pair["overlap_seconds"],
+        "union_seconds": pair["union_seconds"],
+        "jaccard": pair["jaccard"],
     }
+
+
+def compare_vad_segments_multi(segment_sets: dict[str, list[tuple[float, float]]]) -> dict:
+    """複数VADの区間統計と全ペアの重なりを返す。"""
+    merged = {name: _merged_intervals(segments) for name, segments in segment_sets.items()}
+    summaries = {name: summarize_segments(segments) for name, segments in segment_sets.items()}
+    pairwise = {}
+    names = sorted(merged)
+    for i, first in enumerate(names):
+        for second in names[i + 1:]:
+            overlap = _intersection_seconds(merged[first], merged[second])
+            union = (
+                sum(end - start for start, end in merged[first])
+                + sum(end - start for start, end in merged[second])
+                - overlap
+            )
+            pairwise[f"{first}|{second}"] = {
+                "overlap_seconds": overlap,
+                "union_seconds": union,
+                "jaccard": overlap / union if union else 0.0,
+            }
+    return {"summaries": summaries, "pairwise": pairwise}
 
 
 def bin_transcript_segments(segments: list[dict], bin_seconds: float = 30.0) -> dict[int, str]:
@@ -1184,9 +1217,7 @@ def bin_transcript_segments(segments: list[dict], bin_seconds: float = 30.0) -> 
     return {index: " ".join(parts).strip() for index, parts in bins.items()}
 
 
-def compare_transcripts(energy_segments: list[dict], silero_segments: list[dict], bin_seconds: float = 30.0) -> dict:
-    energy_bins = bin_transcript_segments(energy_segments, bin_seconds)
-    silero_bins = bin_transcript_segments(silero_segments, bin_seconds)
+def _compare_bins(energy_bins: dict[int, str], silero_bins: dict[int, str], bin_seconds: float) -> dict:
     indexes = sorted(set(energy_bins) | set(silero_bins))
     exact = 0
     ratios = []
@@ -1209,28 +1240,91 @@ def compare_transcripts(energy_segments: list[dict], silero_segments: list[dict]
     }
 
 
+def compare_transcripts(energy_segments: list[dict], silero_segments: list[dict], bin_seconds: float = 30.0) -> dict:
+    return _compare_bins(
+        bin_transcript_segments(energy_segments, bin_seconds),
+        bin_transcript_segments(silero_segments, bin_seconds),
+        bin_seconds,
+    )
+
+
+def compare_transcripts_multi(transcript_sets: dict[str, list[dict]], bin_seconds: float = 30.0) -> dict:
+    """複数VADの文字起こしを30秒ビンで全ペア比較する。"""
+    binned = {name: bin_transcript_segments(segments, bin_seconds) for name, segments in transcript_sets.items()}
+    names = sorted(binned)
+    pairwise = {}
+    for i, first in enumerate(names):
+        for second in names[i + 1:]:
+            pairwise[f"{first}|{second}"] = _compare_bins(binned[first], binned[second], bin_seconds)
+    all_bins = set()
+    for bins in binned.values():
+        all_bins |= set(bins)
+    return {"bins": len(all_bins), "pairwise": pairwise}
+
+
 def write_vad_comparison(path, vad_stats: dict, transcript_stats: dict) -> Path:
     path = Path(path)
-    lines = ["# VAD comparison: energy vs silero", "", "## 区間統計"]
-    lines.append(f"{'metric':14}{'energy':>12}{'silero':>12}")
+    names = list(vad_stats["summaries"])
+    lines = ["# VAD comparison", "", "## 区間統計"]
+    lines.append(f"{'metric':14}" + "".join(f"{name:>12}" for name in names))
     for key in ("count", "speech_seconds", "mean_seconds", "max_seconds"):
-        lines.append(f"{key:14}{vad_stats['energy'][key]:>12.2f}{vad_stats['silero'][key]:>12.2f}")
-    lines.append("")
-    lines.append(
-        f"overlap {vad_stats['overlap_seconds']:.1f}s / union {vad_stats['union_seconds']:.1f}s "
-        f"(Jaccard {vad_stats['jaccard']:.3f})"
-    )
-    lines.extend(["", "## 文字起こし比較(30秒ビン)"])
-    lines.append(f"bins: {transcript_stats['bins']}")
-    lines.append(f"exact match: {transcript_stats['exact_match_rate']:.1%}")
-    lines.append(f"mean similarity: {transcript_stats['mean_ratio']:.3f}")
-    lines.extend(["", "## 差分の大きいビン"])
-    for ratio, start, energy_text, silero_text in transcript_stats["worst"]:
-        lines.append(f"--- {format_hms(start)} (similarity {ratio:.3f})")
-        lines.append(f"energy: {energy_text}")
-        lines.append(f"silero: {silero_text}")
+        lines.append(f"{key:14}" + "".join(f"{vad_stats['summaries'][name][key]:>12.2f}" for name in names))
+    lines.extend(["", "## ペア比較(区間の重なり)"])
+    for pair, stats in vad_stats["pairwise"].items():
+        lines.append(
+            f"{pair}: overlap {stats['overlap_seconds']:.1f}s / union {stats['union_seconds']:.1f}s "
+            f"(Jaccard {stats['jaccard']:.3f})"
+        )
+    lines.extend(["", "## 文字起こし比較(30秒ビン)", f"bins: {transcript_stats['bins']}"])
+    for pair, stats in transcript_stats["pairwise"].items():
+        lines.append(f"{pair}: exact {stats['exact_match_rate']:.1%}, mean similarity {stats['mean_ratio']:.3f}")
+    lines.extend(["", "## 差分の大きいビン(各ペア上位3)"])
+    for pair, stats in transcript_stats["pairwise"].items():
+        first, second = pair.split("|")
+        lines.append(f"--- {pair}")
+        for ratio, start, first_text, second_text in stats["worst"][:3]:
+            lines.append(f"  {format_hms(start)} (similarity {ratio:.3f})")
+            lines.append(f"    {first}: {first_text}")
+            lines.append(f"    {second}: {second_text}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
+
+
+def load_firered_vad():
+    if onnx_asr is None:
+        raise RuntimeError('FireRedVAD を使うには onnx-asr が必要です: pip install "onnx-asr[cpu,hub]"')
+    return onnx_asr.load_vad("firered-vad")
+
+
+def detect_speech_segments_firered(samples, vad, sr=SAMPLE_RATE, max_segment=50.0, workdir=None) -> list[tuple[float, float]]:
+    """FireRedVAD(onnx-asr)の発話区間。最大 max_segment 秒に分割し、最小長を捨てる。"""
+    samples = np.asarray(samples, dtype=np.float32)
+    if samples.size == 0:
+        return []
+    directory = Path(workdir) if workdir is not None else Path(tempfile.gettempdir())
+    directory.mkdir(parents=True, exist_ok=True)
+    wav_path = directory / f"_firered_{os.getpid()}_{time.monotonic_ns()}.wav"
+    write_wav(wav_path, samples)
+    try:
+        raw_segments = list(vad.segment(str(wav_path)))
+    finally:
+        try:
+            wav_path.unlink()
+        except OSError:
+            pass
+    total_seconds = len(samples) / sr
+    result = []
+    for start, end in raw_segments:
+        start = max(0.0, float(start))
+        end = min(total_seconds, float(end))
+        if end - start < MIN_SEGMENT_SECONDS:
+            continue
+        while end - start > max_segment:
+            result.append((start, start + max_segment))
+            start += max_segment
+        if end - start >= MIN_SEGMENT_SECONDS:
+            result.append((start, end))
+    return result
 
 
 if __name__ == "__main__":
