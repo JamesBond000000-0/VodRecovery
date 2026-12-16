@@ -384,12 +384,34 @@ def load_vod_recovery_module(path):
 
 
 def list_recent_streams(module, streamer: str) -> list[dict]:
-    """Recent 配信(VOD)一覧。取得できなければ空リスト。"""
+    """Recent 配信(VOD)一覧。VodRecovery と同じく vodvod API と GQL を統合する。"""
+    vod_streams = []
     try:
-        streams = module.fetch_recent_streams_api(streamer)
+        if hasattr(module, "fetch_vod_vod_streams"):
+            vod_streams = module.fetch_vod_vod_streams(streamer) or []
     except Exception:
-        return []
-    return streams or []
+        vod_streams = []
+    try:
+        api_streams = module.fetch_recent_streams_api(streamer) or []
+    except Exception:
+        api_streams = []
+    if api_streams:
+        try:
+            merged = module.merge_api_and_vod_streams(api_streams, vod_streams)
+            if merged:
+                return merged
+        except Exception:
+            pass
+    return vod_streams or api_streams
+
+
+def find_recent_stream_by_id(module, streamer: str | None, vod_id: str) -> dict | None:
+    if not streamer:
+        return None
+    for stream in list_recent_streams(module, streamer):
+        if str(stream.get("stream_id")) == str(vod_id):
+            return stream
+    return None
 
 
 def select_stream_interactive(streams: list[dict], input_fn=input) -> dict | None:
@@ -851,6 +873,10 @@ def resolve_inputs(args, module, input_fn=input) -> dict:
         if meta:
             streamer_from_id, timestamp = meta
             streamer = streamer or streamer_from_id
+        else:
+            match = find_recent_stream_by_id(module, streamer, vod_id)
+            if match:
+                timestamp = match.get("dt_utc")
 
     if not m3u8 and module is not None:
         if not streamer:

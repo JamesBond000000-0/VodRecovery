@@ -510,3 +510,25 @@ def test_silero_probabilities_uses_context():
     tt.silero_probabilities(np.zeros(16000 * 2, dtype=np.float32), session)
     assert session.lengths[0] == tt.SILERO_WINDOW
     assert session.lengths[1] == tt.SILERO_WINDOW + 64
+
+
+def test_list_recent_streams_merges_vodvod_and_gql():
+    fake = SimpleNamespace(
+        fetch_vod_vod_streams=lambda name: [{"stream_id": "A", "dt_utc": "2026-12-16 01:57:37", "title": "vod"}],
+        fetch_recent_streams_api=lambda name: [{"stream_id": "A", "dt_utc": "2026-12-16 01:57:37", "title": "gql"}],
+        merge_api_and_vod_streams=lambda api, vod: [{**api[0], **vod[0]}] if api and vod else (api or vod),
+    )
+    streams = tt.list_recent_streams(fake, "someone")
+    assert streams[0]["title"] == "vod"
+
+
+def test_resolve_inputs_vod_id_from_vodvod_list():
+    fake = SimpleNamespace(
+        fetch_twitch_data=lambda vid: None,
+        fetch_vod_vod_streams=lambda name: [{"stream_id": "316863905778", "dt_utc": "2026-12-16 01:57:37", "title": "t"}],
+        fetch_recent_streams_api=lambda name: None,
+    )
+    args = tt.build_arg_parser().parse_args(["twitchreo", "--vod-id", "316863905778"])
+    result = tt.resolve_inputs(args, fake, input_fn=lambda p="": "")
+    assert result["timestamp"] == "2026-12-16 01:57:37"
+    assert result["streamer"] == "twitchreo"
